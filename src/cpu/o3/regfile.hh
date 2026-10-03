@@ -402,6 +402,10 @@ class PhysRegFile
         statistics::Vector totalAceValue;
         statistics::Vector numBits;
         statistics::Formula AVF;
+        statistics::Scalar fddInsts;
+        statistics::Scalar tddInsts;
+        statistics::Vector refundedAceValue;
+        statistics::Formula AVFNoDead;
 
     } regFileStats;
 };
