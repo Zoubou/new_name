@@ -44,10 +44,12 @@
 #ifndef __CPU_O3_CPU_HH__
 #define __CPU_O3_CPU_HH__
 
+#include <deque>
 #include <iostream>
 #include <list>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "arch/generic/pcstate.hh"
@@ -115,6 +117,32 @@ class CPU : public BaseCPU
 
     using PerThreadUnifiedRenameMap =
         UnifiedRenameMap::PerThreadUnifiedRenameMap;
+
+    struct TddRead
+    {
+        uint64_t consumerSeq = 0;
+        int64_t  ace = 0;
+        int      cls = 0;
+        Tick     tick = 0;
+        bool     refunded = false;
+    };
+
+    struct TddNode
+    {
+        std::string opcode;
+        bool removable = false;
+        bool dead = false;
+        int  numDests = 0;
+        int  killedDests = 0;
+        int  liveReads = 0;
+        std::vector<TddRead> reads;
+        std::vector<uint64_t> parents;
+    };
+
+    std::unordered_map<uint64_t, TddNode> tddGraph;
+    std::deque<uint64_t> tddWindow;
+
+    const size_t TDD_WINDOW_MAX_SIZE = 50000;
 
     /** Overall CPU status. */
     Status _status;
