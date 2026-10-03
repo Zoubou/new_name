@@ -226,17 +226,6 @@ class Commit
     /** Updates the overall status of commit with the nextStatus, and
      * tell the CPU if commit is active/inactive.
      */
-    struct TrackedInst
-    {
-        Tick commitTick;
-        std::vector<PhysRegIdPtr> destRegs;
-        std::vector<RegClassType> srcClasses;
-        std::vector<int64_t> addedAceValues;
-    };
-
-    std::deque<TrackedInst> deadInstWindow;
-
-    void evaluateDeadInstWindow();
 
     void updateStatus();
 
