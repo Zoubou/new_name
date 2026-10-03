@@ -117,8 +117,9 @@ class SimpleFreeList
             }
         }
 
+        reg->resetDeadInstTracking();
         reg->resetInstTypeAceTicks();
-        reg->setAceTicks(0);
+        reg->resetAceTicks();
         reg->resetTotalAceValue();
 
         Tick regTicks = curTick() - reg->getFillTimeTick();
