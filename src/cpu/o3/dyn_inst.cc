@@ -67,6 +67,8 @@ DynInst::DynInst(const Arrays &arrays, const StaticInstPtr &static_inst,
     srcRegValuesLarge.resize(staticInst->numSrcRegs());
     srcRegReadDurations.resize(staticInst->numSrcRegs(), 0);
     srcRegPendingAceValues.resize(staticInst->numSrcRegs(), 0);
+    srcRegReadTicks.resize(staticInst->numSrcRegs(), 0);
+    destLastReadTicks.resize(numDestRegs(), 0);
 
     status.reset();
 
@@ -210,7 +212,7 @@ DynInst::~DynInst()
      * explicitly since that's part of the DynInst's buffer and is already
      * going to be freed as part of deleting the DynInst.
      */
-    for (int i = 0; i < _numDests; i++) {
+        for (int i = 0; i < _numDests; i++) {
         _flatDestIdx[i].~RegId();
         _destIdx[i].~PhysRegIdPtr();
         _prevDestIdx[i].~PhysRegIdPtr();
