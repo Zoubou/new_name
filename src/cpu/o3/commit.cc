@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "base/compiler.hh"
 #include "base/loader/symtab.hh"
@@ -155,6 +156,209 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
 }
 
 std::string Commit::name() const { return cpu->name() + ".commit"; }
+
+namespace
+{
+
+using TddNode = CPU::TddNode;
+using TddRead = CPU::TddRead;
+
+bool
+tddConsumerDead(const CPU *cpu, uint64_t seq)
+{
+    auto it = cpu->tddGraph.find(seq);
+    return it != cpu->tddGraph.end() && it->second.dead;
+}
+
+/**
+ * Refund the read intervals of node's value(s) that only dead instructions
+ * needed.  A read is refundable when its consumer is dead AND no live
+ * consumer reads the value later (a flip before a live read still reaches
+ * that live read, so that interval must stay ACE).
+ * Only call once every dest of the node has been overwritten, because only
+ * then is the list of reads final.
+ */
+void
+tddRefundReads(CPU *cpu, TddNode &node)
+{
+    Tick last_live = 0;
+    bool any_live = false;
+    for (const auto &r : node.reads) {
+        if (!tddConsumerDead(cpu, r.consumerSeq)) {
+            any_live = true;
+            last_live = std::max(last_live, r.tick);
+        }
+    }
+
+    auto &stats = cpu->getRegFile().regFileStats;
+    for (auto &r : node.reads) {
+        if (r.refunded || !tddConsumerDead(cpu, r.consumerSeq))
+            continue;
+        if (any_live && r.tick <= last_live)
+            continue;
+
+        r.refunded = true;
+        if (r.ace > 0) {
+            stats.totalAceValue[r.cls] -= r.ace;
+            stats.refundedAceValue[r.cls] += r.ace;
+            DPRINTF(ACEAnalysis, "   -> refund %ld ACE bit-ticks (class %d) "
+                    "read by dead sn:%llu\n", r.ace, r.cls, r.consumerSeq);
+        }
+    }
+}
+
+/**
+ * Re-examine a node whose value was just overwritten (or whose consumer just
+ * died).  If it turns out to be dead, cascade to its parents.
+ */
+void
+tddEvaluate(CPU *cpu, uint64_t start_seq)
+{
+    auto &stats = cpu->getRegFile().regFileStats;
+    std::vector<uint64_t> work{start_seq};
+
+    while (!work.empty()) {
+        const uint64_t seq = work.back();
+        work.pop_back();
+
+        auto it = cpu->tddGraph.find(seq);
+        if (it == cpu->tddGraph.end())
+            continue;
+        TddNode &node = it->second;
+
+        // Value still lives in a register: more readers may still come.
+        if (node.killedDests < node.numDests)
+            continue;
+
+        bool newly_dead = false;
+        if (node.removable && !node.dead && node.liveReads == 0) {
+            node.dead = true;
+            newly_dead = true;
+            if (node.reads.empty()) {
+                ++stats.fddInsts;
+                DPRINTF(ACEAnalysis, "[sn:%llu] FDD dead inst %s\n",
+                        seq, node.opcode.c_str());
+            } else {
+                ++stats.tddInsts;
+                DPRINTF(ACEAnalysis, "[sn:%llu] TDD dead inst %s\n",
+                        seq, node.opcode.c_str());
+            }
+        }
+
+        tddRefundReads(cpu, node);
+
+        if (newly_dead) {
+            // I no longer consume my sources: one live read less per edge.
+            for (uint64_t pseq : node.parents) {
+                auto pit = cpu->tddGraph.find(pseq);
+                if (pit == cpu->tddGraph.end())
+                    continue;
+                --pit->second.liveReads;
+                work.push_back(pseq);
+            }
+        }
+    }
+}
+
+/**
+ * Called once for every committed instruction, in program order, after
+ * commitHead() succeeded.
+ */
+void
+tddOnCommit(CPU *cpu, const DynInstPtr &inst)
+{
+    const uint64_t seq = inst->seqNum;
+    const bool pred_true = inst->readPredicate();
+
+    // ---- 1. Which destinations were really renamed (and are trackable)? --
+    std::vector<int> dests;
+    bool has_misc_dest = false;
+    for (int i = 0; i < (int)inst->numDestRegs(); i++) {
+        PhysRegIdPtr d = inst->renamedDestIdx(i);
+        PhysRegIdPtr p = inst->prevDestIdx(i);
+        if (!d)
+            continue;
+        if (d->is(MiscRegClass))
+            has_misc_dest = true;
+        if (p && !d->is(InvalidRegClass) && !d->is(MiscRegClass) && d != p)
+            dests.push_back(i);
+    }
+
+    // ---- 2. May this instruction ever be classified as dead? -------------
+    // Anything with an architectural side effect is always live.  Loads are
+    // treated as removable; add "|| inst->isLoad()" below to be conservative.
+    const bool removable = pred_true && !dests.empty() && !has_misc_dest &&
+        !inst->isControl() && !inst->isStore() &&
+        !inst->isStoreConditional() && !inst->isAtomic() &&
+        !inst->isNonSpeculative() && !inst->isSerializing() &&
+        !inst->isSerializeBefore() && !inst->isSerializeAfter() &&
+        !inst->isFullMemBarrier() && !inst->isReadBarrier() &&
+        !inst->isWriteBarrier() && !inst->isQuiesce() &&
+        !inst->isSyscall() && !inst->isUnverifiable() &&
+        !inst->isDelayedCommit();
+
+    // A predicated-off instruction only forwards the old value (see
+    // DynInst::forwardOldRegs): it is a pass-through, not a producer.
+    TddNode *node = nullptr;
+    if (pred_true && !dests.empty()) {
+        node = &cpu->tddGraph[seq];
+        node->removable = removable;
+        node->numDests = (int)dests.size();
+        if (DTRACE(ACEAnalysis))
+            node->opcode = inst->staticInst->getName();
+        cpu->tddWindow.push_back(seq);
+    }
+
+    // ---- 3. Record my reads on the producers of my sources ---------------
+    for (int i = 0; i < (int)inst->numSrcRegs(); i++) {
+        PhysRegIdPtr s = inst->renamedSrcIdx(i);
+        if (!s || s->is(InvalidRegClass) || s->is(MiscRegClass))
+            continue;
+
+        auto pit = cpu->tddGraph.find(s->getProducerSeqNum());
+        if (pit == cpu->tddGraph.end())
+            continue;               // initial value or evicted: treat as live
+
+        TddRead r;
+        r.consumerSeq = seq;
+        r.ace = inst->getSrcRegPendingAce(i);
+        r.cls = s->classValue();
+        r.tick = inst->getSrcRegReadTick(i);
+        pit->second.reads.push_back(r);
+        pit->second.liveReads++;    // live until proven dead
+        if (node)
+            node->parents.push_back(pit->first);
+    }
+
+    // ---- 4. Stamp my dests, and kill the values I overwrite --------------
+    std::vector<uint64_t> killed;
+    for (int i : dests) {
+        PhysRegIdPtr d = inst->renamedDestIdx(i);
+        PhysRegIdPtr p = inst->prevDestIdx(i);
+        if (pred_true) {
+            d->setProducerInfo("", (int)inst->numSrcRegs(), seq);
+            auto kit = cpu->tddGraph.find(p->getProducerSeqNum());
+            if (kit != cpu->tddGraph.end()) {
+                kit->second.killedDests++;
+                killed.push_back(kit->first);
+            }
+        } else {
+            // Value survives in the new register; it was not overwritten.
+            d->setProducerInfo("", p->getProducerNumSrcs(),
+                               p->getProducerSeqNum());
+        }
+    }
+    for (uint64_t k : killed)
+        tddEvaluate(cpu, k);
+
+    // ---- 5. Bound the memory of the shadow graph -------------------------
+    while (cpu->tddWindow.size() > cpu->TDD_WINDOW_MAX_SIZE) {
+        cpu->tddGraph.erase(cpu->tddWindow.front());
+        cpu->tddWindow.pop_front();
+    }
+}
+
+} // anonymous namespace
 
 void
 Commit::regProbePoints()
@@ -897,112 +1101,6 @@ Commit::commit()
     }
 }
 
-void
-Commit::evaluateDeadInstWindow()
-{
-    if (!deadInstWindow.empty()) {
-        DPRINTF(ACEAnalysis, "Evaluating window. Current Tick: %lu,
-            Total Insts in Window: %d\n",
-                curTick(), deadInstWindow.size());
-    }
-
-    while (!deadInstWindow.empty()) {
-        TrackedInst& oldestInst = deadInstWindow.front();
-
-        if (curTick() - oldestInst.commitTick < deadInstThreshold) {
-            DPRINTF(ACEAnalysis, "Oldest inst committed at %lu.
-                Age: %lu < Threshold: %lu. Exiting loop.\n",
-                    oldestInst.commitTick,
-                    (curTick() - oldestInst.commitTick), deadInstThreshold);
-            break;
-        }
-
-        bool isDead = false;
-
-        if (!oldestInst.destRegs.empty()) {
-            bool allDestsAreDead = true;
-
-            for (auto& destReg : oldestInst.destRegs) {
-                Tick lastRead = destReg->getLastReadTick();
-                Tick lastWrite = destReg->getLastWriteTick();
-
-                bool isRegDead = false;
-                bool isRecycled = (lastWrite > oldestInst.commitTick);
-
-                if (!isRecycled) {
-
-                    if (lastRead < lastWrite) {
-                        isRegDead = true;
-                    }
-                } else {
-
-                    if (lastRead <= oldestInst.commitTick) {
-                        isRegDead = true;
-                    }
-                }
-
-                // Αν έστω και ένας προορισμός ΔΕΝ είναι dead,
-                // όλη η εντολή σώζεται.
-                if (!isRegDead) {
-                    allDestsAreDead = false;
-                }
-
-                DPRINTF(ACEAnalysis, " ->
-                    Sub-Evaluation Reg [Class:%d, Index:%d] |
-                     Commit: %lu | LastRead: %lu |
-                     LastWrite: %lu | RegResult: %s\n",
-                        (int)destReg->classValue(), destReg->index(),
-                        oldestInst.commitTick, lastRead, lastWrite,
-                        isRegDead ? "DEAD" : "ALIVE");
-            }
-
-            isDead = allDestsAreDead;
-
-            DPRINTF(ACEAnalysis, "Evaluating Inst Final Result ->
-                Combined Dest Regs Outcome: %s\n",
-                    isDead ? "DEAD" : "ALIVE");
-
-        } else {
-            isDead = false;
-            DPRINTF(ACEAnalysis, "Inst has no tracked DestRegs.
-                Automatically evaluated as ALIVE.\n");
-        }
-
-        if (isDead) {
-            for (size_t i = 0; i < oldestInst.srcClasses.size(); i++) {
-                RegClassType rClass = oldestInst.srcClasses[i];
-                int64_t falseValue = oldestInst.addedAceValues[i];
-                size_t classIdx = static_cast<size_t>(rClass);
-
-                if (classIdx < cpu->getRegFile().regFileStats.
-                    totalAceValue.size()) {
-                    double currentStatVal =
-                    cpu->getRegFile().regFileStats.
-                    totalAceValue[rClass].value();
-
-                    if (currentStatVal >= falseValue) {
-                        DPRINTF(ACEAnalysis, "   -> Subtracting %ld
-                            ACE ticks from Class %d due to
-                            dead instruction.\n",
-                                falseValue, (int)classIdx);
-                        cpu->getRegFile().regFileStats.
-                        totalAceValue[rClass] -= falseValue;
-                    } else {
-                        DPRINTF(ACEAnalysis, "   -> Capping subtraction
-                            for Class %d to
-                            prevent negative value
-                            (Current: %f, Tried to sub: %ld).\n",
-                                (int)classIdx, currentStatVal, falseValue);
-                        cpu->getRegFile().regFileStats.
-                        totalAceValue[rClass] -= currentStatVal;
-                    }
-                }
-            }
-        }
-
-        deadInstWindow.pop_front();
-    }
-}
 
 void
 Commit::commitInsts()
@@ -1099,74 +1197,8 @@ Commit::commitInsts()
                 stats.committedInstType[tid][head_inst->opClass()]++;
                 ppCommit->notify(head_inst);
 
-                if (trackDeadInsts) {
-                    TrackedInst tInst;
-                    tInst.commitTick = curTick();
-
-                    int srcAddedCount = 0;
-                    int srcExcludedCount = 0;
-                    std::string debugAceValues = "";
-
-                    if (head_inst->numDestRegs() > 0) {
-                        PhysRegIdPtr destReg = head_inst->renamedDestIdx(0);
-
-                        if (!destReg->is(CCRegClass) &&
-                            !destReg->is(MiscRegClass) &&
-                            !destReg->is(InvalidRegClass)) {
-
-                            tInst.destRegs.push_back(destReg);
-                        }
-                    }
-
-                    for (int i = 0; i < head_inst->numSrcRegs(); i++) {
-                        PhysRegIdPtr srcReg = head_inst->renamedSrcIdx(i);
-
-                        if (!srcReg->is(CCRegClass) &&
-                            !srcReg->is(MiscRegClass) &&
-                            !srcReg->is(InvalidRegClass)) {
-
-                            tInst.srcClasses.push_back(srcReg->classValue());
-
-                            int64_t pendingAce = head_inst->
-                            getSrcRegPendingAce(i);
-                            tInst.addedAceValues.push_back(pendingAce);
-
-                            srcAddedCount++;
-                            debugAceValues +=
-                            "Reg[" + std::to_string(i) + "]=
-                            " + std::to_string(pendingAce) + " ";
-                        } else {
-                            srcExcludedCount++;
-                        }
-                    }
-
-                    if (!tInst.destRegs.empty() || !tInst.srcClasses.empty()) {
-                        deadInstWindow.push_back(tInst);
-
-                        if (!tInst.destRegs.empty()) {
-                            PhysRegIdPtr primaryDest = tInst.destRegs.front();
-                            DPRINTF(ACEAnalysis, "[sn:%llu] Pushed to
-                                deadInstWindow at Tick %lu.
-                                DestReg Class: %d, Index: %d
-                                | Src Added: %d, Excluded: %d |
-                                PendingACE: %s\n",
-                                    head_inst->seqNum, tInst.commitTick,
-                                    (int)primaryDest->classValue(),
-                                    primaryDest->index(),
-                                    srcAddedCount, srcExcludedCount,
-                                    debugAceValues.c_str());
-                        } else {
-                            DPRINTF(ACEAnalysis, "[sn:%llu] Pushed to
-                                deadInstWindow
-                                at Tick %lu. DestReg: None | Src Added: %d,
-                                Excluded: %d |
-                                PendingACE: %s\n",
-                                    head_inst->seqNum, tInst.commitTick,
-                                    srcAddedCount, srcExcludedCount,
-                                    debugAceValues.c_str());
-                        }
-                    }
-                }
+                if (trackDeadInsts)
+                    tddOnCommit(cpu, head_inst);
 
                 // update nesting depth
                 if (head_inst->isHtmStart())
@@ -1282,9 +1314,6 @@ Commit::commitInsts()
         stats.commitEligibleSamples++;
     }
 
-    if (trackDeadInsts) {
-        evaluateDeadInstWindow();
-    }
 }
 
 bool
