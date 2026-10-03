@@ -47,6 +47,7 @@
 #include <deque>
 #include <list>
 #include <string>
+#include <unordered_map>
 
 //#include "arch/x86/insts/micromediaop.hh"
 #include "base/refcnt.hh"
@@ -81,6 +82,10 @@ class DynInst : public ExecContext, public RefCounted
             InstSeqNum seq_num, CPU *cpu);
 
   public:
+
+    std::vector<Tick> destLastReadTicks;
+
+    /** The list of instructions. */
     // The list of instructions iterator type.
     typedef typename std::list<DynInstPtr>::iterator ListIt;
 
@@ -217,6 +222,7 @@ class DynInst : public ExecContext, public RefCounted
     std::vector<std::vector<uint8_t>> srcRegValuesLarge;
     std::vector<Tick> srcRegReadDurations;
     std::vector<int64_t> srcRegPendingAceValues;
+    std::vector<Tick> srcRegReadTicks;
 
     /** Indexes of the destination misc. registers. They are needed to defer
      * the write accesses to the misc. registers until the commit stage, when
@@ -1182,8 +1188,39 @@ class DynInst : public ExecContext, public RefCounted
         std::vector<gem5::StaticInst::ImmOperand> imms =
                              staticInst->getImmediates();
 
-        if (numSrcs < 1 && imms.empty()) return;
-        if ((numSrcs + (int)imms.size()) < 2) return;
+        if (DTRACE(ACEAnalysis)) {
+            // Print only the first few instances of every micro-op name.
+            static std::unordered_map<std::string, int> shown;
+            const std::string nm = staticInst->getName();
+            if (shown[nm]++ < 6) {
+                std::string line = std::string("and/or/shift/ctrl=") +
+                    (isAnd() ? "1" : "0") + (isOr() ? "1" : "0") +
+                    (isShift() ? "1" : "0") + (isControl() ? "1" : "0") +
+                    " srcs=" + std::to_string(numSrcs) +
+                    " imms=" + std::to_string(imms.size());
+                if (numDestRegs() > 0) {
+                    const RegId &d = staticInst->destRegIdx(0);
+                    line += " dest0=" + std::to_string((int)d.classValue()) +
+                            ":" + std::to_string((int)d.index());
+                }
+                for (int i = 0; i < numSrcs; i++) {
+                    const RegId &s = staticInst->srcRegIdx(i);
+                    line += " | s" + std::to_string(i) + "=" +
+                        std::to_string((int)s.classValue()) + ":" +
+                        std::to_string((int)s.index()) +
+                        " val=" + std::to_string((unsigned long long)
+                                                 srcRegValues[i]) +
+                        " dur=" + std::to_string(
+                            (unsigned long long)srcRegReadDurations[i]);
+                }
+                for (size_t i = 0; i < imms.size(); i++)
+                    line += " | imm" + std::to_string(i) + "=" +
+                        std::to_string((unsigned long long)imms[i].value) +
+                        "/" + std::to_string(imms[i].bytes) + "B";
+                DPRINTF(ACEAnalysis, "MASKDBG %s | %s | %s\n", nm,
+                        staticInst->disassemble(0), line);
+            }
+        }
 
         // 1. Identify which registers are being read for the first time
         for (int idx = 0; idx < numSrcs; idx++) {
@@ -1393,6 +1430,12 @@ class DynInst : public ExecContext, public RefCounted
         return 0;
     }
 
+        Tick getSrcRegReadTick(int idx) const {
+        if (idx >= 0 && idx < (int)srcRegReadTicks.size())
+            return srcRegReadTicks[idx];
+        return 0;
+    }
+
     uint16_t
     getInstTypeFlags() const {
         uint16_t flags = 0;
@@ -1421,23 +1464,30 @@ class DynInst : public ExecContext, public RefCounted
             return 0;
 
         Tick durationBeforeRead = curTick() - reg->getLastTick();
-
         RegVal val = cpu->getReg(reg, getInstTypeFlags(), threadNumber);
 
-        if (idx < (int)srcRegValues.size()) {
+        if (idx < numSrcRegs()) {
             srcRegValues[idx] = val;
-            srcRegReadDurations[idx] = durationBeforeRead;
-            size_t regBits = reg->regClass().regBytes() * 8;
+            srcRegReadTicks[idx] = curTick();
 
-            if (cpu->isLogicalMaskingEnabled() &&
-                (getInstTypeFlags() & (PhysRegId::InstTypeAnd |
-                                       PhysRegId::InstTypeOr |
-                                       PhysRegId::InstTypeShift |
-                                       PhysRegId::InstTypeControl))) {
+            if (!reg->is(MiscRegClass) && !reg->is(CCRegClass)) {
 
-                srcRegPendingAceValues[idx] = 0;
+                srcRegReadDurations[idx] = durationBeforeRead;
+                size_t regBits = reg->regClass().regBytes() * 8;
+
+                if (cpu->isLogicalMaskingEnabled() &&
+                    (getInstTypeFlags() & (PhysRegId::InstTypeAnd |
+                                           PhysRegId::InstTypeOr |
+                                           PhysRegId::InstTypeShift |
+                                           PhysRegId::InstTypeControl))) {
+                    srcRegPendingAceValues[idx] = 0;
+                } else {
+                    srcRegPendingAceValues[idx] = durationBeforeRead * regBits;
+                }
+
             } else {
-                srcRegPendingAceValues[idx] = durationBeforeRead * regBits;
+                srcRegReadDurations[idx] = 0;
+                srcRegPendingAceValues[idx] = 0;
             }
         }
         return val;
@@ -1451,28 +1501,35 @@ class DynInst : public ExecContext, public RefCounted
             return;
 
         Tick durationBeforeRead = curTick() - reg->getLastTick();
-
         cpu->getReg(reg, val, getInstTypeFlags(), threadNumber);
 
-        if (idx >= 0 && static_cast<size_t>(idx) < srcRegValuesLarge.size()) {
+        if (idx < numSrcRegs()) {
             size_t bytes = reg->regClass().regBytes();
-            srcRegReadDurations[idx] = durationBeforeRead;
+
             srcRegValuesLarge[idx].assign(
                 static_cast<uint8_t*>(val),
                 static_cast<uint8_t*>(val) + bytes
             );
+            srcRegReadTicks[idx] = curTick();
 
-            size_t regBits = bytes * 8;
+            if (!reg->is(MiscRegClass) && !reg->is(CCRegClass)) {
 
-            if (cpu->isLogicalMaskingEnabled() &&
-                (getInstTypeFlags() & (PhysRegId::InstTypeAnd |
-                                       PhysRegId::InstTypeOr |
-                                       PhysRegId::InstTypeShift |
-                                       PhysRegId::InstTypeControl))) {
+                srcRegReadDurations[idx] = durationBeforeRead;
+                size_t regBits = bytes * 8;
 
-                srcRegPendingAceValues[idx] = 0;
+                if (cpu->isLogicalMaskingEnabled() &&
+                    (getInstTypeFlags() & (PhysRegId::InstTypeAnd |
+                                           PhysRegId::InstTypeOr |
+                                           PhysRegId::InstTypeShift |
+                                           PhysRegId::InstTypeControl))) {
+                    srcRegPendingAceValues[idx] = 0;
+                } else {
+                    srcRegPendingAceValues[idx] = durationBeforeRead * regBits;
+                }
+
             } else {
-                srcRegPendingAceValues[idx] = durationBeforeRead * regBits;
+                srcRegReadDurations[idx] = 0;
+                srcRegPendingAceValues[idx] = 0;
             }
         }
     }
@@ -1486,7 +1543,7 @@ class DynInst : public ExecContext, public RefCounted
     /** @todo: Make results into arrays so they can handle multiple dest
      *  registers.
      */
-    void
+        void
     setRegOperand(const StaticInst *si, int idx, RegVal val) override
     {
         const PhysRegIdPtr reg = renamedDestIdx(idx);
