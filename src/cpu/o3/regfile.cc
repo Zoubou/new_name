@@ -66,7 +66,16 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
                "Total ACE Value"),
       ADD_STAT(numBits, statistics::units::Count::get(),
                "Number of bits"),
-      ADD_STAT(AVF, statistics::units::Ratio::get(), "Register AVF")
+      ADD_STAT(AVF, statistics::units::Ratio::get(),
+               "Register AVF"),
+      ADD_STAT(fddInsts, statistics::units::Count::get(),
+               "Committed first-level dynamically dead instructions"),
+      ADD_STAT(tddInsts, statistics::units::Count::get(),
+               "Committed transitively dead instructions"),
+      ADD_STAT(refundedAceValue, statistics::units::Count::get(),
+               "ACE bit-ticks removed by dead-instruction analysis"),
+      ADD_STAT(AVFNoDead, statistics::units::Ratio::get(),
+               "Register AVF before the dead-instruction refund")
 {
     const int NumRegClasses = CCRegClass + 1;
 
@@ -76,6 +85,7 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
     numRegs.init(NumRegClasses);
     totalAceValue.init(NumRegClasses);
     numBits.init(NumRegClasses);
+    refundedAceValue.init(NumRegClasses);
 
     const char *reg_names[] = {"Int",     "Float", "Vec", "VecElem",
                                "VecPred", "Mat",   "CC",  "Misc"};
@@ -92,6 +102,8 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
             numRegs.subname(i, reg_names[i]);
             numBits.subname(i, reg_names[i]);
             AVF.subname(i, reg_names[i]);
+            refundedAceValue.subname(i, reg_names[i]);
+            AVFNoDead.subname(i, reg_names[i]);
         }
     }
 
@@ -104,6 +116,9 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
     // Element-wise vector division for the formula
     AVF = totalAceValue / (numRegs * numBits * simTicks);
     AVF.precision(6);
+    AVFNoDead = (totalAceValue + refundedAceValue) /
+                (numRegs * numBits * simTicks);
+    AVFNoDead.precision(6);
 
     // Hide zero entries to keep the stats file clean
     totalAceTicks.flags(statistics::nozero);
@@ -113,6 +128,8 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
     totalAceValue.flags(statistics::nozero);
     numBits.flags(statistics::nozero);
     AVF.flags(statistics::nozero | statistics::nonan);
+    refundedAceValue.flags(statistics::nozero);
+    AVFNoDead.flags(statistics::nozero | statistics::nonan);
 }
 
 void
