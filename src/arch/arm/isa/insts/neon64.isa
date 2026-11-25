@@ -53,7 +53,7 @@ let {{
     def threeEqualRegInstX(name, Name, opClass, types, rCount, op,
                            readDest=False, pairwise=False, scalar=False,
                            byElem=False, decoder='Generic', complex=False,
-                           extra='', nepSrc=''):
+                           extra='', nepSrc='', maskFlags=[]):
         assert (not pairwise) or ((not byElem) and (not scalar))
         global header_output, exec_output, decoders
         eWalkCode = simd64EnabledCheckCode + '''
@@ -168,7 +168,7 @@ let {{
                                "DataX2RegImmOp" if byElem else "DataX2RegOp",
                                { "code": eWalkCode,
                                  "r_count": rCount,
-                                 "op_class": opClass }, [])
+                                 "op_class": opClass }, maskFlags)
         iop.snippets["code"] += zeroSveVecRegUpperPartCode % "AA64FpDest"
         if byElem:
             header_output += NeonX2RegImmOpDeclare.subst(iop)
@@ -316,7 +316,8 @@ let {{
 
     def twoEqualRegInstX(name, Name, opClass, types, rCount, op,
                          readDest=False, scalar=False, byElem=False,
-                         hasImm=False, isDup=False, extra_check='', nepSrc=''):
+                         hasImm=False, isDup=False, extra_check='', nepSrc='',
+                         maskFlags=[]):
         global header_output, exec_output
         assert (not isDup) or byElem
         if byElem:
@@ -394,7 +395,7 @@ let {{
                                "DataX1RegImmOp" if hasImm else "DataX1RegOp",
                                { "code": eWalkCode,
                                  "r_count": rCount,
-                                 "op_class": opClass }, [])
+                                 "op_class": opClass }, maskFlags)
         iop.snippets["code"] += zeroSveVecRegUpperPartCode % "AA64FpDest"
         if hasImm:
             header_output += NeonX1RegImmOpDeclare.subst(iop)
@@ -790,7 +791,8 @@ let {{
                           "class_name" : Name }
             exec_output += NeonXExecDeclare.subst(substDict)
 
-    def oneRegImmInstX(name, Name, opClass, types, rCount, op, readDest=False):
+    def oneRegImmInstX(name, Name, opClass, types, rCount, op, readDest=False,
+                       maskFlags=[]):
         global header_output, exec_output
         eWalkCode = simd64EnabledCheckCode + '''
         RegVect destReg;
@@ -823,7 +825,7 @@ let {{
         iop = ArmInstObjParams(name, Name, "DataXImmOnlyOp",
                                { "code": eWalkCode,
                                  "r_count": rCount,
-                                 "op_class": opClass }, [])
+                                 "op_class": opClass }, maskFlags)
         iop.snippets["code"] += zeroSveVecRegUpperPartCode % "AA64FpDest"
         header_output += NeonX1RegImmOnlyOpDeclare.subst(iop)
         exec_output += NeonXEqualRegOpExecute.subst(iop)
@@ -1055,18 +1057,22 @@ let {{
                       addAcrossCode, False, False, True)
     # AND
     andCode = "destElem = srcElem1 & srcElem2;"
-    threeEqualRegInstX("and", "AndDX", "SimdAluOp", ("uint64_t",), 2, andCode)
-    threeEqualRegInstX("and", "AndQX", "SimdAluOp", ("uint64_t",), 4, andCode)
+    threeEqualRegInstX("and", "AndDX", "SimdAluOp", ("uint64_t",), 2, andCode,
+                       maskFlags=["IsLogical", "IsAnd"])
+    threeEqualRegInstX("and", "AndQX", "SimdAluOp", ("uint64_t",), 4, andCode,
+                       maskFlags=["IsLogical", "IsAnd"])
     # BIC (immediate)
     bicImmCode = "destElem &= ~imm;"
     oneRegImmInstX("bic", "BicImmDX", "SimdAluOp", ("uint64_t",), 2,
-                   bicImmCode, True)
+                   bicImmCode, True, maskFlags=["IsLogical", "IsAnd"])
     oneRegImmInstX("bic", "BicImmQX", "SimdAluOp", ("uint64_t",), 4,
-                   bicImmCode, True)
+                   bicImmCode, True, maskFlags=["IsLogical", "IsAnd"])
     # BIC (register)
     bicCode = "destElem = srcElem1 & ~srcElem2;"
-    threeEqualRegInstX("bic", "BicDX", "SimdAluOp", ("uint64_t",), 2, bicCode)
-    threeEqualRegInstX("bic", "BicQX", "SimdAluOp", ("uint64_t",), 4, bicCode)
+    threeEqualRegInstX("bic", "BicDX", "SimdAluOp", ("uint64_t",), 2, bicCode,
+                       maskFlags=["IsLogical", "IsAnd"])
+    threeEqualRegInstX("bic", "BicQX", "SimdAluOp", ("uint64_t",), 4, bicCode,
+                       maskFlags=["IsLogical", "IsAnd"])
     # BIF
     bifCode = "destElem = (destElem & srcElem2) | (srcElem1 & ~srcElem2);"
     threeEqualRegInstX("bif", "BifDX", "SimdAluOp", ("uint64_t",), 2, bifCode,
@@ -2200,18 +2206,22 @@ let {{
     # NOT -> alias to MVN
     # ORN
     ornCode = "destElem = srcElem1 | ~srcElem2;"
-    threeEqualRegInstX("orn", "OrnDX", "SimdAluOp", ("uint64_t",), 2, ornCode)
-    threeEqualRegInstX("orn", "OrnQX", "SimdAluOp", ("uint64_t",), 4, ornCode)
+    threeEqualRegInstX("orn", "OrnDX", "SimdAluOp", ("uint64_t",), 2, ornCode,
+                       maskFlags=["IsLogical", "IsAnd"])
+    threeEqualRegInstX("orn", "OrnQX", "SimdAluOp", ("uint64_t",), 4, ornCode,
+                       maskFlags=["IsLogical", "IsAnd"])
     # ORR (immediate)
     orrImmCode = "destElem |= imm;"
     oneRegImmInstX("orr", "OrrImmDX", "SimdAluOp", ("uint64_t",), 2,
-                   orrImmCode, True)
+                   orrImmCode, True, maskFlags=["IsLogical", "IsAnd"])
     oneRegImmInstX("orr", "OrrImmQX", "SimdAluOp", ("uint64_t",), 4,
-                   orrImmCode, True)
+                   orrImmCode, True, maskFlags=["IsLogical", "IsAnd"])
     # ORR (register)
     orrCode = "destElem = srcElem1 | srcElem2;"
-    threeEqualRegInstX("orr", "OrrDX", "SimdAluOp", ("uint64_t",), 2, orrCode)
-    threeEqualRegInstX("orr", "OrrQX", "SimdAluOp", ("uint64_t",), 4, orrCode)
+    threeEqualRegInstX("orr", "OrrDX", "SimdAluOp", ("uint64_t",), 2, orrCode,
+                       maskFlags=["IsLogical", "IsAnd"])
+    threeEqualRegInstX("orr", "OrrQX", "SimdAluOp", ("uint64_t",), 4, orrCode,
+                       maskFlags=["IsLogical", "IsAnd"])
     # PMUL
     pmulCode = '''
             destElem = 0;
@@ -2440,9 +2450,9 @@ let {{
                 destElem = srcElem1 << imm;
     '''
     twoEqualRegInstX("shl", "ShlDX", "SimdShiftOp", unsignedTypes, 2, shlCode,
-                     hasImm=True)
+                     hasImm=True, maskFlags=["IsLogical", "IsShift"])
     twoEqualRegInstX("shl", "ShlQX", "SimdShiftOp", unsignedTypes, 4, shlCode,
-                     hasImm=True)
+                     hasImm=True, maskFlags=["IsLogical", "IsShift"])
     # SHLL, SHLL2
     shllCode = "destElem = ((BigElement)srcElem1) << (sizeof(Element) * 8);"
     twoRegLongInstX("shll", "ShllX", "SimdShiftOp", smallTypes, shllCode)
@@ -3364,9 +3374,9 @@ let {{
             }
     '''
     threeEqualRegInstX("sshl", "SshlDX", "SimdShiftOp", signedTypes, 2,
-                       shlCode)
+                       shlCode, maskFlags=["IsLogical", "IsShift"])
     threeEqualRegInstX("sshl", "SshlQX", "SimdShiftOp", signedTypes, 4,
-                       shlCode)
+                       shlCode, maskFlags=["IsLogical", "IsShift"])
     # SSHLL, SSHLL2
     shllCode = '''
             if (imm >= sizeof(destElem) * 8) {
@@ -3391,9 +3401,9 @@ let {{
             }
     '''
     twoEqualRegInstX("sshr", "SshrDX", "SimdShiftOp", signedTypes, 2, shrCode,
-                     hasImm=True)
+                     hasImm=True, maskFlags=["IsLogical", "IsShift"])
     twoEqualRegInstX("sshr", "SshrQX", "SimdShiftOp", signedTypes, 4, shrCode,
-                     hasImm=True)
+                     hasImm=True, maskFlags=["IsLogical", "IsShift"])
     # SSRA
     sraCode = '''
             Element mid;;
@@ -3905,9 +3915,9 @@ let {{
                      rsraCode, True, hasImm=True)
     # USHL
     threeEqualRegInstX("ushl", "UshlDX", "SimdShiftOp", unsignedTypes, 2,
-                       shlCode)
+                       shlCode, maskFlags=["IsLogical", "IsShift"])
     threeEqualRegInstX("ushl", "UshlQX", "SimdShiftOp", unsignedTypes, 4,
-                       shlCode)
+                       shlCode, maskFlags=["IsLogical", "IsShift"])
     # USHLL, USHLL2
     twoRegLongInstX("ushll", "UshllX", "SimdShiftOp", smallUnsignedTypes,
                     shllCode, hasImm=True)
@@ -3915,9 +3925,9 @@ let {{
                     shllCode, hi=True, hasImm=True)
     # USHR
     twoEqualRegInstX("ushr", "UshrDX", "SimdShiftOp", unsignedTypes, 2,
-                     shrCode, hasImm=True)
+                     shrCode, hasImm=True, maskFlags=["IsLogical", "IsShift"])
     twoEqualRegInstX("ushr", "UshrQX", "SimdShiftOp", unsignedTypes, 4,
-                     shrCode, hasImm=True)
+                     shrCode, hasImm=True, maskFlags=["IsLogical", "IsShift"])
     # USQADD
     usqaddCode = '''
             FPSCR fpscr = (FPSCR) FpscrQc;
