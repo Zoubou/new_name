@@ -89,15 +89,20 @@ let {{
     eRegOp2 = "[[maybe_unused]] uint64_t secOp = " + \
               "extendReg64(Op264, extendType, shiftAmt, intWidth);"
 
+    # ---- logical-masking (ACE analysis) tags --------------------------------
+    # optArgs are extra instruction flags.  EOR / EON are left untagged on
+    # purpose (like xor on x86 / RISC-V).  The XEReg forms of and/orr/eor
+    # do not exist in the architecture, so they never get a tag.
     def buildDataWork(mnem, code, flagType, suffix, buildCc, buildNonCc,
-                      base, templateBase):
+                      base, templateBase, optArgs = []):
         code = '''
         [[maybe_unused]] uint64_t resTemp = 0;
         ''' + code
         ccCode = createCcCode64(carryCode64[flagType], overflowCode64[flagType])
         Name = mnem.capitalize() + suffix
-        iop = ArmInstObjParams(mnem, Name, base, code)
-        iopCc = ArmInstObjParams(mnem + "s", Name + "Cc", base, code + ccCode)
+        iop = ArmInstObjParams(mnem, Name, base, code, optArgs)
+        iopCc = ArmInstObjParams(mnem + "s", Name + "Cc", base, code + ccCode,
+                                 optArgs)
 
         def subst(iop):
             global header_output, decoder_output, exec_output
@@ -112,15 +117,15 @@ let {{
 
     def buildXImmDataInst(mnem, code, flagType = "logic", \
                           buildCc = True, buildNonCc = True, \
-                          suffix = "XImm"):
+                          suffix = "XImm", optArgs = []):
         buildDataWork(mnem, immOp2 + code, flagType, suffix,
-                      buildCc, buildNonCc, "DataXImmOp", "DataXImm")
+                      buildCc, buildNonCc, "DataXImmOp", "DataXImm", optArgs)
 
     def buildXSRegDataInst(mnem, code, flagType = "logic", \
                            buildCc = True, buildNonCc = True, \
-                           suffix = "XSReg"):
+                           suffix = "XSReg", optArgs = []):
         buildDataWork(mnem, sRegOp2 + code, flagType, suffix,
-                      buildCc, buildNonCc, "DataXSRegOp", "DataXSReg")
+                      buildCc, buildNonCc, "DataXSRegOp", "DataXSReg", optArgs)
 
     def buildXERegDataInst(mnem, code, flagType = "logic", \
                            buildCc = True, buildNonCc = True, \
@@ -129,15 +134,18 @@ let {{
                       buildCc, buildNonCc, "DataXERegOp", "DataXEReg")
 
     def buildDataInst(mnem, code, flagType = "logic",
-                      buildCc = True, buildNonCc = True):
-        buildXImmDataInst(mnem, code, flagType, buildCc, buildNonCc)
-        buildXSRegDataInst(mnem, code, flagType, buildCc, buildNonCc)
+                      buildCc = True, buildNonCc = True, optArgs = []):
+        buildXImmDataInst(mnem, code, flagType, buildCc, buildNonCc,
+                          optArgs = optArgs)
+        buildXSRegDataInst(mnem, code, flagType, buildCc, buildNonCc,
+                           optArgs = optArgs)
         buildXERegDataInst(mnem, code, flagType, buildCc, buildNonCc)
 
     buildXImmDataInst("adr", "Dest64 = RawPC + imm", buildCc = False);
     buildXImmDataInst("adrp", "Dest64 = (RawPC & ~mask(12)) + imm",
                       buildCc = False);
-    buildDataInst("and", "Dest64 = resTemp = Op164 & secOp;")
+    buildDataInst("and", "Dest64 = resTemp = Op164 & secOp;",
+                  optArgs = ["IsLogical", "IsAnd"])
     buildDataInst("eor", "Dest64 = Op164 ^ secOp;", buildCc = False)
     buildXSRegDataInst("eon", "Dest64 = Op164 ^ ~secOp;", buildCc = False)
     buildDataInst("sub", "Dest64 = resTemp = Op164 - secOp;", "sub")
@@ -146,9 +154,12 @@ let {{
             "Dest64 = resTemp = Op164 + secOp + %s;" % oldC, "add")
     buildXSRegDataInst("sbc",
             "Dest64 = resTemp = Op164 - secOp - !%s;" % oldC, "sub")
-    buildDataInst("orr", "Dest64 = Op164 | secOp;", buildCc = False)
-    buildXSRegDataInst("orn", "Dest64 = Op164 | ~secOp;", buildCc = False)
-    buildXSRegDataInst("bic", "Dest64 = resTemp = Op164 & ~secOp;")
+    buildDataInst("orr", "Dest64 = Op164 | secOp;", buildCc = False,
+                  optArgs = ["IsLogical", "IsOr"])
+    buildXSRegDataInst("orn", "Dest64 = Op164 | ~secOp;", buildCc = False,
+                       optArgs = ["IsLogical", "IsOr"])
+    buildXSRegDataInst("bic", "Dest64 = resTemp = Op164 & ~secOp;",
+                       optArgs = ["IsLogical", "IsAnd"])
 
     def buildDataXImmInst(mnem, code, optArgs = []):
         global header_output, decoder_output, exec_output
@@ -218,11 +229,14 @@ let {{
     ''', overrideOpClass="IntMultOp")
 
     buildDataXRegInst("asrv", 2,
-        "Dest64 = shiftReg64(Op164, Op264, ASR, intWidth)")
+        "Dest64 = shiftReg64(Op164, Op264, ASR, intWidth)",
+        optArgs = ["IsLogical","IsShift"])
     buildDataXRegInst("lslv", 2,
-        "Dest64 = shiftReg64(Op164, Op264, LSL, intWidth)")
+        "Dest64 = shiftReg64(Op164, Op264, LSL, intWidth)",
+        optArgs = ["IsLogical","IsShift"])
     buildDataXRegInst("lsrv", 2,
-        "Dest64 = shiftReg64(Op164, Op264, LSR, intWidth)")
+        "Dest64 = shiftReg64(Op164, Op264, LSR, intWidth)",
+        optArgs = ["IsLogical","IsShift"])
     buildDataXRegInst("rorv", 2,
         "Dest64 = shiftReg64(Op164, Op264, ROR, intWidth)")
 
