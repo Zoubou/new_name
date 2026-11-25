@@ -38,6 +38,10 @@
 #ifndef __ARCH_ARM_INSTS_DATA64_HH__
 #define __ARCH_ARM_INSTS_DATA64_HH__
 
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
 #include "arch/arm/insts/static_inst.hh"
 #include "base/trace.hh"
 
@@ -61,6 +65,17 @@ class DataXImmOp : public ArmStaticInst
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+  public:
+    /** Logical immediate (AND / ANDS / ORR): 'imm' is already the fully
+     *  replicated bitmask, exactly what the instruction ANDs / ORs with. */
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        if (isAnd() || isOr())
+            return {ImmOperand{imm, (size_t)(intWidth / 8)}};
+        return {};
+    }
 };
 
 class DataXImmOnlyOp : public ArmStaticInst
@@ -77,6 +92,20 @@ class DataXImmOnlyOp : public ArmStaticInst
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+  public:
+    /** AdvSIMD modified immediate (only BIC / ORR are tagged): 'imm' is
+     *  the 64-bit replicated pattern.  Immediates are reported the way the
+     *  AND / OR sees them: BIC ANDs with ~imm. */
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        if (isAnd())
+            return {ImmOperand{~imm, 8}};
+        if (isOr())
+            return {ImmOperand{imm, 8}};
+        return {};
+    }
 };
 
 class DataXSRegOp : public ArmStaticInst
@@ -96,6 +125,49 @@ class DataXSRegOp : public ArmStaticInst
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+    /** Is source slot 'idx' the (shifted) Rm?  The generated code mentions
+     *  Op264 before Op164, so with Rn == Rm slot 0 is Rm. */
+    bool
+    srcIsRm(int idx) const
+    {
+        return op1 != op2 ? srcSlotIs(idx, op2) : idx == 0;
+    }
+
+    /** BIC / BICS / ORN complement the (shifted) Rm. */
+    bool
+    complementsRm() const
+    {
+        return std::strncmp(mnemonic, "bic", 3) == 0 ||
+               std::strncmp(mnemonic, "orn", 3) == 0;
+    }
+
+  public:
+    SrcRole
+    getSrcRole(int idx) const override
+    {
+        if (srcIsRm(idx) && complementsRm())
+            return SrcRole::InvertedData;
+        return SrcRole::Data;
+    }
+
+    /** Rm goes through "LSL/LSR/ASR/ROR #shiftAmt" before the AND / OR. */
+    PreShift
+    getSrcPreShift(int idx) const override
+    {
+        PreShift ps;
+        if (!srcIsRm(idx))
+            return ps;
+        switch (shiftType) {
+          case LSL: ps.kind = ShiftKind::Lsl; break;
+          case LSR: ps.kind = ShiftKind::Lsr; break;
+          case ASR: ps.kind = ShiftKind::Asr; break;
+          case ROR: ps.kind = ShiftKind::Ror; break;
+          default: return ps;
+        }
+        ps.amount = shiftAmt;
+        return ps;
+    }
 };
 
 class DataXERegOp : public ArmStaticInst
@@ -145,6 +217,17 @@ class DataX1RegImmOp : public ArmStaticInst
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+  public:
+    /** AdvSIMD shift by immediate (SHL / USHR / SSHR are tagged): 'imm'
+     *  is the shift distance. */
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        if (isShift())
+            return {ImmOperand{imm, 1}};
+        return {};
+    }
 };
 
 class DataX1Reg2ImmOp : public ArmStaticInst
@@ -153,15 +236,50 @@ class DataX1Reg2ImmOp : public ArmStaticInst
     RegIndex dest, op1;
     uint64_t imm1, imm2;
 
+    /** Count of an UBFM / SBFM that is really "LSL/LSR/ASR #imm". */
+    uint8_t bfShiftAmt = 0;
+
     DataX1Reg2ImmOp(const char *mnem, ExtMachInst _machInst, OpClass __opClass,
                     RegIndex _dest, RegIndex _op1, uint64_t _imm1,
                     uint64_t _imm2) :
         ArmStaticInst(mnem, _machInst, __opClass), dest(_dest), op1(_op1),
         imm1(_imm1), imm2(_imm2)
-    {}
+    {
+        // Logical-masking analysis.  AArch64 bitfield-move class
+        // (bits 28:23 == 100110), opc 00 = SBFM, 10 = UBFM; imm1 = immr,
+        // imm2 = imms.  Only the LSL / LSR / ASR aliases are tagged:
+        //   LSR #c : UBFM immr = c,    imms = w-1
+        //   ASR #c : SBFM immr = c,    imms = w-1
+        //   LSL #c : UBFM immr = w-c,  imms = immr-1  (immr != 0)
+        // UBFX, UBFIZ, SXTB, UXTH, ... stay untagged (full credit).
+        if (aarch64 && bits(machInst, 28, 23) == 0x26) {
+            const unsigned opc = bits(machInst, 30, 29);
+            const unsigned w = intWidth;
+            if (opc == 0 || opc == 2) {
+                if (imm2 == w - 1) {
+                    flags[IsLogical] = true;
+                    flags[IsShift] = true;
+                    bfShiftAmt = imm1;
+                } else if (opc == 2 && imm1 != 0 && imm2 + 1 == imm1) {
+                    flags[IsLogical] = true;
+                    flags[IsShift] = true;
+                    bfShiftAmt = w - imm1;
+                }
+            }
+        }
+    }
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+  public:
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        if (isShift())
+            return {ImmOperand{bfShiftAmt, 1}};
+        return {};
+    }
 };
 
 class DataX2RegOp : public ArmStaticInst
@@ -177,6 +295,51 @@ class DataX2RegOp : public ArmStaticInst
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+    /** Position of source slot 'idx' among the vector-register sources
+     *  (the generated AdvSIMD code lists them Vn, Vm, [Vd]). */
+    int
+    vecSrcOrdinal(int idx) const
+    {
+        int n = 0;
+        for (int i = 0; i < idx; i++)
+            if (srcRegIdx(i).is(VecRegClass))
+                n++;
+        return n;
+    }
+
+  public:
+    SrcRole
+    getSrcRole(int idx) const override
+    {
+        if (idx < 0 || idx >= numSrcRegs())
+            return SrcRole::Data;
+
+        if (srcRegIdx(idx).is(VecRegClass)) {
+            // AdvSIMD, three registers of the same size.  Tagged forms:
+            //   AND ORR            Vn, Vm            both data
+            //   BIC ORN            Vn, ~Vm
+            //   USHL SSHL          Vn data, Vm = per-lane signed count
+            if (vecSrcOrdinal(idx) == 1) {
+                if (isShift())
+                    return SrcRole::ShiftCount;
+                if (std::strncmp(mnemonic, "bic", 3) == 0 ||
+                    std::strncmp(mnemonic, "orn", 3) == 0)
+                    return SrcRole::InvertedData;
+            }
+            return SrcRole::Data;
+        }
+
+        // LSLV / LSRV / ASRV: Op164 (slot 0) is the data, Op264 (slot 1)
+        // the shift count.  With Rn == Rm the two slots hold the same
+        // register.
+        if (isShift()) {
+            const bool isRm = (op1 != op2) ? srcSlotIs(idx, op2) : idx == 1;
+            if (isRm)
+                return SrcRole::ShiftCount;
+        }
+        return SrcRole::Data;
+    }
 };
 
 class DataX2RegImmOp : public ArmStaticInst
