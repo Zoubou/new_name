@@ -38,3 +38,12 @@ configs/dram/lowp_sweep.cfg
 .vscode
 typings
 .DS_Store
+test_logic.c
+test_logic_x86
+regfile_results_large
+runs_large
+regfile_results_ace
+runs_ace
+spec_results
+spec_results_1b
+ace_results
