@@ -60,6 +60,15 @@ class %(class_name)s : public %(base_class)s
         %(constructor)s;
     }
 
+    unsigned getVecLiveBits() const override { return %(r_count)d * 32; }
+        unsigned getLaneBits() const override { return sizeof(Element) * 8; }
+        ShiftSem
+        getShiftSem() const override
+        {
+            return ShiftSem{ShiftCountKind::SignedByte,
+                            std::is_signed_v<Element>};
+        }
+
     Fault execute(ExecContext *, trace::InstRecord *) const override;
 };
 }};
@@ -109,6 +118,15 @@ class %(class_name)s : public %(base_class)s
         %(constructor)s;
     }
 
+    unsigned getVecLiveBits() const override { return %(r_count)d * 32; }
+        unsigned getLaneBits() const override { return sizeof(Element) * 8; }
+        ShiftSem
+        getShiftSem() const override
+        {
+            return ShiftSem{ShiftCountKind::Saturating,
+                            std::is_signed_v<Element>};
+        }
+
     Fault execute(ExecContext *, trace::InstRecord *) const override;
 };
 }};
@@ -133,6 +151,9 @@ class %(class_name)s : public %(base_class)s
         %(set_reg_idx_arr)s;
         %(constructor)s;
     }
+
+    unsigned getVecLiveBits() const override { return %(r_count)d * 32; }
+    unsigned getLaneBits() const override { return sizeof(Element) * 8; }
 
     Fault execute(ExecContext *, trace::InstRecord *) const override;
 };
