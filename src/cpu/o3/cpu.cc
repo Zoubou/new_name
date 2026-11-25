@@ -115,6 +115,10 @@ CPU::CPU(const BaseO3CPUParams &params)
       lastRunningCycle(curCycle()),
       cpuStats(this)
 {
+    fatal_if(params.tdd_window_max_size == 0,
+             "tdd_window_max_size must be at least 1");
+    TDD_WINDOW_MAX_SIZE = params.tdd_window_max_size;
+
     fatal_if(FullSystem && params.numThreads > 1,
             "SMT is not supported in O3 in full system mode currently.");
 
