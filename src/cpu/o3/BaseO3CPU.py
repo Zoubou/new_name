@@ -240,6 +240,12 @@ class BaseO3CPU(BaseCPU):
         1, "Max number of taken predictions per cycle"
     )
 
+    tdd_window_max_size = Param.UInt64(
+        50000,
+        "Number of committed producers kept in the transitively-dead "
+        "shadow graph; older values are forgotten (treated as live)",
+    )
+
 
 add_citation(
     BaseO3CPU,
