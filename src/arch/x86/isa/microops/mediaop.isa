@@ -67,6 +67,7 @@ def template MediaOpDeclare {{
             %(is_or_flag_init)s;
             %(is_shift_flag_init)s;
             %(constructor)s;
+            %(src_role_init)s;
         }
 
         Fault execute(ExecContext *, trace::InstRecord *) const override;
@@ -79,6 +80,25 @@ let {{
     header_output = ""
     decoder_output = ""
     exec_output = ""
+
+    def makeSrcRoleInit(cls, iop):
+        # Slot order == order of the setSrcRegIdx(_numSrcRegs++, ...) calls
+        # in the generated constructor, so read the roles back from that text.
+        stmts = []
+        idx = 0
+        for line in iop.constructor.split('\n'):
+            if 'setSrcRegIdx' not in line:
+                continue
+            if 'ccRegClass' in line:
+                kind = 'cc'
+            else:
+                m = re.search(r'RegClass\[(src1|src2|dest)\]', line)
+                kind = m.group(1) if m else 'other'
+            role = getattr(cls, kind + '_role')
+            stmts.append('setSrcRole(%d, StaticInst::SrcRole::%s);' %
+                         (idx, role))
+            idx += 1
+        return ' '.join(stmts)
 
     class MediaOpMeta(type):
         def buildCppClasses(self, name, Name, suffix, code,
@@ -136,6 +156,7 @@ let {{
                             opt_args)
 
             # Generate the actual code (finally!)
+            iop.src_role_init = makeSrcRoleInit(self, iop)
             header_output += MediaOpDeclare.subst(iop)
             exec_output += MediaOpExecute.subst(iop)
 
@@ -190,6 +211,11 @@ let {{
         is_and_flag_init = ""
         is_or_flag_init = ""
         is_shift_flag_init = ""
+        src1_role = "Data"
+        src2_role = "Data"
+        dest_role = "Merge"
+        cc_role = "Flag"
+        other_role = "Data"
 
         def __init__(self, *args, size=None, destSize=None, srcSize=None,
                 ext=None):
@@ -490,6 +516,7 @@ let {{
         def __init__(self, dest, src1, src2):
             super().__init__(dest, src1, src2, size=1)
         op_class = 'SimdAluOp'
+        is_logical_flag_init = "flags[IsLogical] = true;"
         code = '''
             FpDestReg_uqw = FpSrcReg1_uqw ^ FpSrcReg2_uqw;
         '''
@@ -520,13 +547,14 @@ let {{
         op_class = 'SimdAluOp'
         is_logical_flag_init = "flags[IsLogical] = true;"
         is_and_flag_init = "flags[IsAnd] = true;"
+        src1_role = "InvertedData"
         code = '''
             FpDestReg_uqw = ~FpSrcReg1_uqw & FpSrcReg2_uqw;
         '''
 
     class Mminf(Media3Op):
         op_class = 'SimdFloatCmpOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -578,7 +606,7 @@ let {{
 
     class Mmaxf(Media3Op):
         op_class = 'SimdFloatCmpOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -708,7 +736,7 @@ let {{
 
     class Msqrt(Media2Op):
         op_class = 'SimdFloatSqrtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -752,7 +780,7 @@ let {{
     # compute approximate reciprocal --- single-precision only
     class Mrcp(Media2Op):
         op_class = 'SimdFloatAluOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -784,7 +812,7 @@ let {{
 
     class Maddf(Media3Op):
         op_class = 'SimdFloatAddOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -832,7 +860,7 @@ let {{
 
     class Msubf(Media3Op):
         op_class = 'SimdFloatAddOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -880,7 +908,7 @@ let {{
 
     class Mmulf(Media3Op):
         op_class = 'SimdFloatMultOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -928,7 +956,7 @@ let {{
 
     class Mdivf(Media3Op):
         op_class = 'SimdFloatDivOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1146,6 +1174,8 @@ let {{
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
         op_class = 'SimdShiftOp'
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
 
             assert(srcSize == destSize);
@@ -1176,6 +1206,8 @@ let {{
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
         op_class = 'SimdShiftOp'
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
 
             assert(srcSize == destSize);
@@ -1210,6 +1242,8 @@ let {{
         operand_types = (FloatDestOp, FloatSrc1Op, Op2)
         op_class = 'SimdShiftOp'
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
 
             assert(srcSize == destSize);
@@ -1237,7 +1271,7 @@ let {{
 
     class Cvtf2i(Media2Op):
         op_class = 'SimdFloatCvtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1309,7 +1343,7 @@ let {{
 
     class Cvti2f(Media2Op):
         op_class = 'SimdFloatCvtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1369,7 +1403,7 @@ let {{
 
     class Cvtf2f(Media2Op):
         op_class = 'SimdFloatCvtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1475,7 +1509,7 @@ let {{
 
     class Mcmpf2r(Media3Op):
         op_class = 'SimdFloatCvtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1560,7 +1594,7 @@ let {{
     class Mcmpf2rf(Media2Op):
         operand_types = (FloatSrc1Op, FloatSrc2Op)
         op_class = 'SimdFloatCvtOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = '''
             union floatInt
             {
@@ -1618,7 +1652,7 @@ let {{
         def __init__(self):
             super().__init__(size=2)
         op_class = 'FloatMiscOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         code = 'FTW = 0xFFFF;'
 
     class Blend(Media3Op):
