@@ -29,6 +29,7 @@
 #ifndef __ARCH_RISCV_INSTS_VECTOR_HH__
 #define __ARCH_RISCV_INSTS_VECTOR_HH__
 
+#include <cstring>
 #include <string>
 
 #include "arch/riscv/faults.hh"
@@ -189,6 +190,70 @@ protected:
         vflmul(vlmul < 0 ? (1.0 / (1 << (-vlmul))) : (1 << vlmul))
     {
         this->flags[IsVector] = true;
+    }
+
+    public:
+    // ---------------- logical-masking (ACE analysis) hooks ----------------
+
+    /** Only the element-wise ops below take the lane path.  Reductions
+     *  (vredand/vredor), mask-register ops, slides ... never do. */
+    bool
+    laneWiseMaskable() const
+    {
+        return std::strncmp(mnemonic, "vand_", 5) == 0 ||
+               std::strncmp(mnemonic, "vandn_", 6) == 0 ||
+               std::strncmp(mnemonic, "vor_", 4) == 0 ||
+               std::strncmp(mnemonic, "vsll_", 5) == 0 ||
+               std::strncmp(mnemonic, "vsrl_", 5) == 0 ||
+               std::strncmp(mnemonic, "vsra_", 5) == 0;
+    }
+
+    unsigned getVecLiveBits() const override
+    { return laneWiseMaskable() ? vlen : 0; }
+
+    unsigned getLaneBits() const override { return sew; }
+
+    RegVal
+    effectiveShiftCount(RegVal raw) const override
+    { return raw & (sew - 1); }
+
+    /** Source-slot layout produced by VectorIntFormat:
+     *    OPIVV : [vs1, vs2, (old Vd), (v0)]
+     *    OPIVX : [rs1, vs2, (old Vd), (v0)]
+     *    OPIVI : [vs2,      (old Vd), (v0)]        (v0 only when vm == 0) */
+    SrcRole
+    getSrcRole(int idx) const override
+    {
+        if (!laneWiseMaskable())
+            return SrcRole::Data;
+        if (!machInst.vm && idx == (int)numSrcRegs() - 1)
+            return SrcRole::Flag;                       // v0
+        if (oldDstIdx >= 0 && idx == oldDstIdx)
+            return SrcRole::Merge;                      // old Vd
+        const bool vi = (machInst.funct3 == 0x3);       // OPIVI: no vs1/rs1
+        if (idx == 0 && !vi) {
+            if (isShift())
+                return SrcRole::ShiftCount;             // vs1 / rs1
+            if (std::strncmp(mnemonic, "vandn_", 6) == 0)
+                return SrcRole::InvertedData;           // vs2 & ~vs1
+        }
+        return SrcRole::Data;
+    }
+
+    /** .vi forms: the 5-bit immediate (instruction bits 19:15). */
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        std::vector<ImmOperand> v;
+        if (laneWiseMaskable() && machInst.funct3 == 0x3) {
+            ImmOperand imm{};
+            // and/or: simm5 sign-extended; shifts: uimm5
+            imm.value = isShift() ? (uint64_t)(machInst.vs1 & 0x1f)
+                                  : (uint64_t)sext<5>(machInst.vs1);
+            imm.bytes = 1;
+            v.push_back(imm);
+        }
+        return v;
     }
 };
 
