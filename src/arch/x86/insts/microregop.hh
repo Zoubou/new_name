@@ -68,6 +68,15 @@ class RegOpBase : public X86MicroopBase
   public:
     const uint8_t dataSize;
     const RegIndex foldOBit;
+
+    unsigned getOperandBits() const override { return dataSize * 8; }
+
+    RegVal
+    effectiveShiftCount(RegVal raw) const override
+    {
+        // Same rule as the Sll/Srl/Sra micro-ops in regop.isa.
+        return raw & ((dataSize == 8) ? 0x3f : 0x1f);
+    }
 };
 
 template <typename ...Operands>
