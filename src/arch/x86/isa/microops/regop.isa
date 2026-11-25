@@ -83,8 +83,8 @@ def template MicroRegOpDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            %(src_role_init)s;
             %(cond_control_flag_init)s;
-            %(is_intalu_flag_init)s;
             %(is_logical_flag_init)s;
             %(is_and_flag_init)s;
             %(is_or_flag_init)s;
@@ -119,6 +119,7 @@ def template MicroRegOpBranchDeclare {{
         {
             %(set_reg_idx_arr)s;
             %(constructor)s;
+            %(src_role_init)s;
             %(cond_control_flag_init)s;
             %(is_intalu_flag_init)s;
             %(is_logical_flag_init)s;
@@ -196,6 +197,24 @@ let {{
             None,
             MicroRegOpExecute)
 
+    def makeSrcRoleInit(cls, iop):
+        # Slot order == order of the setSrcRegIdx(_numSrcRegs++, ...) calls
+        # in the generated constructor, so read the roles back from that text.
+        stmts = []
+        idx = 0
+        for line in iop.constructor.split('\n'):
+            if 'setSrcRegIdx' not in line:
+                continue
+            if 'ccRegClass' in line:
+                kind = 'cc'
+            else:
+                m = re.search(r'RegClass\[(src1|src2|dest)\]', line)
+                kind = m.group(1) if m else 'other'
+            role = getattr(cls, kind + '_role')
+            stmts.append('setSrcRole(%d, StaticInst::SrcRole::%s);' %
+                         (idx, role))
+            idx += 1
+        return ' '.join(stmts)
 
     class RegOpMeta(type):
         def buildCppClasses(self, name, Name, suffix, code, big_code, \
@@ -270,7 +289,7 @@ let {{
                         matcher.sub(imm_name, is_logical_flag_init),
                         matcher.sub(imm_name, is_and_flag_init),
                         matcher.sub(imm_name, is_or_flag_init),
-                        matcher.sub(src2_name, is_shift_flag_init),
+                        matcher.sub(imm_name, is_shift_flag_init),
                         matcher.sub(imm_name, invalidate_srcs),
                         op_class, imm_operand_types)
                 return
@@ -326,6 +345,7 @@ let {{
 
             # Generate the actual code (finally!)
             for iop in iops:
+                iop.src_role_init = makeSrcRoleInit(self, iop)
                 header_output += templates[0].subst(iop)
                 if templates[1]:
                     decoder_output += templates[1].subst(iop)
@@ -409,6 +429,11 @@ let {{
         is_shift_flag_init = ""
         invalidate_srcs = ""
         op_class = "IntAluOp"
+        src1_role = "Data"
+        src2_role = "Data"
+        dest_role = "Merge"
+        cc_role = "Flag"
+        other_role = "Data"
 
         def __init__(self, *ops, flags=None, dataSize="env.dataSize"):
             self.ops = list(map(str, ops))
@@ -472,7 +497,7 @@ let {{
     class BasicRegOp(RegOp):
         operand_types = (FoldedDestOp, FoldedSrc1Op, Op2)
         abstract = True
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
 
         def __init__(self, dest, src1, src2, flags=None,
                 dataSize="env.dataSize"):
@@ -480,7 +505,6 @@ let {{
 
     class LogicRegOp(BasicRegOp):
         abstract = True
-        is_logical_flag_init = "flags[IsLogical] = true;"
         flag_code = '''
             //Don't have genFlags handle the OF, CF, or AF bits
             uint64_t mask = CFBit | ECFBit | OFBit | AFBit;
@@ -552,6 +576,7 @@ let {{
         big_code = 'DestReg = result = (PSrcReg1 + op2) & mask(dataSize * 8);'
 
     class Or(LogicRegOp):
+        is_logical_flag_init = "flags[IsLogical] = true;"
         is_or_flag_init = "flags[IsOr] = true;"
         code = '''
             result = PSrcReg1 | op2;
@@ -584,6 +609,7 @@ let {{
             '''
 
     class And(LogicRegOp):
+        is_logical_flag_init = "flags[IsLogical] = true;"
         is_and_flag_init = "flags[IsAnd] = true;"
         code = '''
             result = PSrcReg1 & op2;
@@ -607,7 +633,7 @@ let {{
 
     class Mul1s(WrRegOp):
         op_class = 'IntMultOp'
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
         code = '''
             int64_t hi, low;
             switch (dataSize) {
@@ -642,7 +668,7 @@ let {{
 
     class Mul1u(WrRegOp):
         op_class = 'IntMultOp'
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
 
         code = '''
             uint64_t hi, low;
@@ -676,12 +702,12 @@ let {{
         '''
 
     class Mulel(RdRegOp):
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
         code = 'DestReg = merge(SrcReg1, dest, ProdLow, dataSize);'
         big_code = 'DestReg = ProdLow & mask(dataSize * 8);'
 
     class Muleh(RdRegOp):
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
         def __init__(self, dest, src1=None, flags=None,
                 dataSize="env.dataSize"):
             if not src1:
@@ -693,7 +719,7 @@ let {{
     # One or two bit divide
     class Div1(WrRegOp):
         op_class = 'IntDivOp'
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
 
         code = '''
             //These are temporaries so that modifying them later won't make
@@ -720,7 +746,7 @@ let {{
     # Step divide
     class Div2(BasicRegOp):
         op_class = 'IntDivOp'
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
 
         divCode = '''
             uint64_t dividend = Remainder;
@@ -785,7 +811,7 @@ let {{
         '''
 
     class Divq(RdRegOp):
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
         code = '''
             if (Quotient != signedPick(Quotient, 0, dataSize)) {
                 fault = std::make_shared<DivideError>();
@@ -796,7 +822,7 @@ let {{
         big_code = 'DestReg = Quotient & mask(dataSize * 8);'
 
     class Divr(RdRegOp):
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_intalu_flag_init = ""
         code = 'DestReg = merge(SrcReg1, dest, Remainder, dataSize);'
         big_code = 'DestReg = Remainder & mask(dataSize * 8);'
 
@@ -823,6 +849,8 @@ let {{
 
     class Sll(BasicRegOp):
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
             uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
             DestReg = merge(DestReg, dest, PSrcReg1 << shiftAmt, dataSize);
@@ -874,6 +902,8 @@ let {{
         # is not defined in the C/C++ standard, we have to mask them out
         # to be sure they're zero.
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
             uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
             uint64_t logicalMask = mask(dataSize * 8 - shiftAmt);
@@ -921,6 +951,8 @@ let {{
         # is not defined in the C/C++ standard, we have to sign extend
         # them manually to be sure.
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
         code = '''
             uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
             uint64_t arithMask = (shiftAmt == 0) ? 0 :
@@ -1154,6 +1186,9 @@ let {{
 
     class Sld(BasicRegOp):
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
+        other_role = "DoubleData"
         sldCode = '''
             uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
             uint8_t dataBits = dataSize * 8;
@@ -1215,6 +1250,9 @@ let {{
 
     class Srd(BasicRegOp):
         is_shift_flag_init = "flags[IsShift] = true;"
+        is_logical_flag_init = "flags[IsLogical] = true;"
+        src2_role = "ShiftCount"
+        other_role = "DoubleData"
         srdCode = '''
             uint8_t shiftAmt = (op2 & ((dataSize == 8) ? mask(6) : mask(5)));
             uint8_t dataBits = dataSize * 8;
