@@ -92,6 +92,7 @@ class RegImmImmOp64 : public ArmISA::ArmStaticInst
             Addr pc, const loader::SymbolTable *symtab) const override;
 };
 
+
 class RegRegImmImmOp64 : public ArmISA::ArmStaticInst
 {
   protected:
@@ -100,16 +101,47 @@ class RegRegImmImmOp64 : public ArmISA::ArmStaticInst
     uint64_t imm1;
     uint64_t imm2;
 
+    /** Count of a UBFM / SBFM that is really "LSL/LSR/ASR #imm". */
+    uint8_t bfShiftAmt = 0;
+
     RegRegImmImmOp64(const char *mnem, ArmISA::ExtMachInst _machInst,
                      OpClass __opClass, RegIndex _dest,
                      RegIndex _op1, uint64_t _imm1,
                      int64_t _imm2) :
         ArmISA::ArmStaticInst(mnem, _machInst, __opClass),
         dest(_dest), op1(_op1), imm1(_imm1), imm2(_imm2)
-    {}
+    {
+        // Logical-masking analysis. Bitfield-move class (bits 28:23 ==
+        // 100110): opc 00 = SBFM, 01 = BFM (never tagged), 10 = UBFM.
+        // imm1 = immr, imm2 = imms. Only the LSL / LSR / ASR aliases.
+        if (aarch64 && bits(machInst, 28, 23) == 0x26) {
+            const unsigned opc = bits(machInst, 30, 29);
+            const unsigned w = intWidth;
+            if (opc == 0 || opc == 2) {
+                if (imm2 == w - 1) {
+                    flags[IsLogical] = true;
+                    flags[IsShift] = true;
+                    bfShiftAmt = imm1;
+                } else if (opc == 2 && imm1 != 0 && imm2 + 1 == imm1) {
+                    flags[IsLogical] = true;
+                    flags[IsShift] = true;
+                    bfShiftAmt = w - imm1;
+                }
+            }
+        }
+    }
 
     std::string generateDisassembly(
             Addr pc, const loader::SymbolTable *symtab) const override;
+
+  public:
+    std::vector<ImmOperand>
+    getImmediates() const override
+    {
+        if (isShift())
+            return {ImmOperand{bfShiftAmt, 1}};
+        return {};
+    }
 };
 
 class RegRegRegImmOp64 : public ArmISA::ArmStaticInst
