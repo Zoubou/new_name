@@ -48,7 +48,15 @@ UnifiedFreeList::UnifiedFreeList(const std::string &_my_name,
         list.setStatPtr(&_regFile->regFileStats.totalResidencyTicks,
                         &_regFile->regFileStats.totalAceTicks,
                         &_regFile->regFileStats.totalAceValue,
-                        &_regFile->regFileStats.instTypeAceTicks);
+                        &_regFile->regFileStats.instTypeAceTicks,
+                        &_regFile->regFileStats.instTypeReads,
+                        &_regFile->regFileStats.instTypeAceValue,
+                        &_regFile->regFileStats.instTypeMaskedValue,
+                        &_regFile->regFileStats.maskSavedAceValue,
+                        &_regFile->regFileStats.maskSavedAnd,
+                        &_regFile->regFileStats.maskSavedOr,
+                        &_regFile->regFileStats.maskSavedShift,
+                        &_regFile->regFileStats.maskSavedBranch);
     }
 
     // Have the register file initialize the free list since it knows
