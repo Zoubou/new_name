@@ -93,6 +93,8 @@ class MediaOpBase : public X86MicroopBase
   public:
     uint8_t getSrcSize() const { return srcSize; }
     uint8_t getDestSize() const { return destSize; }
+
+    unsigned getLaneBits() const override { return srcSize * 8; }
 };
 
 } // namespace X86ISA
