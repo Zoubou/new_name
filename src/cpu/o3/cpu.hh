@@ -125,6 +125,8 @@ class CPU : public BaseCPU
         int      cls = 0;
         Tick     tick = 0;
         bool     refunded = false;
+        uint16_t types = 0;
+        uint32_t reg = 0;
     };
 
     struct TddNode
@@ -142,7 +144,7 @@ class CPU : public BaseCPU
     std::unordered_map<uint64_t, TddNode> tddGraph;
     std::deque<uint64_t> tddWindow;
 
-    const size_t TDD_WINDOW_MAX_SIZE = 50000;
+    size_t TDD_WINDOW_MAX_SIZE = 50000;
 
     /** Overall CPU status. */
     Status _status;
