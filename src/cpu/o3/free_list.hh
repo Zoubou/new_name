@@ -80,24 +80,52 @@ class SimpleFreeList
     statistics::Vector *totalResidencyTicksPtr;
     statistics::Vector *totalAceTicksPtr;
     statistics::Vector *totalAceValuePtr;
-    statistics::Vector *instTypeAceTicksPtr;
+    statistics::Vector2d *instTypeAceTicksPtr;
+    statistics::Vector2d *instTypeReadsPtr;
+    statistics::Vector2d *instTypeAceValuePtr;
+    statistics::Vector2d *instTypeMaskedPtr;
+    statistics::Vector *maskSavedAceValuePtr;
+    statistics::Vector *maskSavedByTypePtr[4];
 
   public:
     SimpleFreeList()
         : totalResidencyTicksPtr(nullptr),
           totalAceTicksPtr(nullptr),
           totalAceValuePtr(nullptr),
-          instTypeAceTicksPtr(nullptr){};
+          instTypeAceTicksPtr(nullptr),
+          instTypeReadsPtr(nullptr),
+          instTypeAceValuePtr(nullptr),
+          instTypeMaskedPtr(nullptr),
+          maskSavedAceValuePtr(nullptr),
+          maskSavedByTypePtr{}{};
 
     // Setter
     void
-    setStatPtr(statistics::Vector *_residency, statistics::Vector *_ace,
-               statistics::Vector *_aceValue, statistics::Vector *_instTypeAce)
+    setStatPtr(statistics::Vector *_residency,
+               statistics::Vector *_ace,
+               statistics::Vector *_aceValue,
+               statistics::Vector2d *_instTypeAce,
+               statistics::Vector2d *_instTypeReads,
+               statistics::Vector2d *_instTypeAceValue,
+               statistics::Vector2d *_instTypeMasked,
+               statistics::Vector *_maskSaved,
+               statistics::Vector *_savedAnd,
+               statistics::Vector *_savedOr,
+               statistics::Vector *_savedShift,
+               statistics::Vector *_savedBranch)
     {
         totalResidencyTicksPtr = _residency;
         totalAceTicksPtr = _ace;
         totalAceValuePtr = _aceValue;
         instTypeAceTicksPtr = _instTypeAce;
+        instTypeReadsPtr = _instTypeReads;
+        instTypeAceValuePtr = _instTypeAceValue;
+        instTypeMaskedPtr = _instTypeMasked;
+        maskSavedAceValuePtr = _maskSaved;
+        maskSavedByTypePtr[0] = _savedAnd;
+        maskSavedByTypePtr[1] = _savedOr;
+        maskSavedByTypePtr[2] = _savedShift;
+        maskSavedByTypePtr[3] = _savedBranch;
     }
 
     /** Add a physical register to the free list */
@@ -111,9 +139,21 @@ class SimpleFreeList
         if (isCommit) {
             (*totalAceTicksPtr)[type] += reg->getACETicks();
             (*totalAceValuePtr)[type] += reg->getTotalAceValue();
+            if (maskSavedAceValuePtr)
+                (*maskSavedAceValuePtr)[type] += reg->getMaskSavedAceValue();
+            for (int t = 0; t < 4; t++) {
+                if (maskSavedByTypePtr[t])
+                    (*maskSavedByTypePtr[t])[type] +=
+                        reg->getMaskSavedAceValueByType(t);
+            }
 
             for (int i = 0; i < PhysRegId::InstTypeNum; i++) {
-                (*instTypeAceTicksPtr)[i] += reg->getInstTypeAceTicks(i);
+                (*instTypeAceTicksPtr)[i][type] += reg->getInstTypeAceTicks(i);
+                (*instTypeReadsPtr)[i][type] += reg->getInstTypeReads(i);
+                (*instTypeAceValuePtr)[i][type] +=
+                    reg->getInstTypeAceValue(i);
+                (*instTypeMaskedPtr)[i][type] +=
+                    reg->getInstTypeMaskSaved(i);
             }
         }
 
@@ -121,6 +161,7 @@ class SimpleFreeList
         reg->resetInstTypeAceTicks();
         reg->resetAceTicks();
         reg->resetTotalAceValue();
+        reg->resetMaskSavedAceValue();
 
         Tick regTicks = curTick() - reg->getFillTimeTick();
         (*totalResidencyTicksPtr)[type] += regTicks;
