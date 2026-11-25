@@ -101,6 +101,15 @@ class X86MicroopBase : public X86StaticInst
     uint8_t opSize;
     uint8_t addrSize;
 
+    StaticInst::SrcRole srcRoles[16] = {};
+
+    void
+    setSrcRole(int idx, StaticInst::SrcRole role)
+    {
+        if (idx >= 0 && idx < 16)
+            srcRoles[idx] = role;
+    }
+
     X86MicroopBase(ExtMachInst _machInst,
             const char *mnem, const char *_instMnem,
             uint64_t setFlags, OpClass __opClass) :
@@ -157,6 +166,13 @@ class X86MicroopBase : public X86StaticInst
 
     // Explicitly import the otherwise hidden branchTarget.
     using StaticInst::branchTarget;
+
+    StaticInst::SrcRole
+    getSrcRole(int idx) const override
+    {
+        return (idx >= 0 && idx < 16) ? srcRoles[idx] :
+                                         StaticInst::SrcRole::Data;
+    }
 };
 
 class MicroCondBase : public X86MicroopBase
