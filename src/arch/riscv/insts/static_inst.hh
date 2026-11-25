@@ -68,9 +68,78 @@ class RiscvStaticInst : public StaticInst
     T64 rvExt(T64 x) const { return rvSelect((T64)(T32)x, x); }
     uint64_t rvZext(uint64_t x) const { return rvExt<uint32_t, uint64_t>(x); }
     int64_t rvSext(int64_t x) const { return rvExt<int32_t, int64_t>(x); }
+    mutable int8_t cmpKindCache = -1;
 
   public:
     ExtMachInst machInst;
+
+     /** True for a 32-bit (non-compressed) encoding. */
+    bool isStdEncoding() const { return machInst.quadRant == 0x3; }
+
+    /** OP-IMM-32 (0x1b) / OP-32 (0x3b): addiw, slliw, sllw, srlw, ...
+     *  They only use the low 32 bits of rs1. */
+    bool
+    isWordForm() const
+    {
+        return isStdEncoding() &&
+               (machInst.opcode5 == 0x06 || machInst.opcode5 == 0x0e);
+    }
+
+    /** Width of the integer operands the operation really uses. */
+    unsigned
+    getOperandBits() const override
+    {
+        return (isWordForm() || machInst.rv_type == RV32) ? 32 : 64;
+    }
+
+    /** Bits of the count that the hardware really looks at. */
+    RegVal
+    effectiveShiftCount(RegVal raw) const override
+    {
+        return raw & ((isWordForm() || machInst.rv_type == RV32) ? 0x1f
+                                                                 : 0x3f);
+    }
+
+    /** Source slot 0 = rs1, slot 1 = rs2 (ROp and CompressedROp).
+     *  Register shifts: rs2 is the count.  andn / orn: rs2 is complemented. */
+    SrcRole
+    getSrcRole(int idx) const override
+    {
+        if (idx == 1) {
+            if (isShift())
+                return SrcRole::ShiftCount;
+            // OP (0x33), funct7 == 0x20  ->  andn (funct3 7), orn (funct3 6)
+            if ((isAnd() || isOr()) && isStdEncoding() &&
+                machInst.opcode5 == 0x0c && machInst.funct7 == 0x20)
+                return SrcRole::InvertedData;
+        }
+        return SrcRole::Data;
+    }
+
+    CmpKind
+    getCmpKind() const override
+    {
+        if (cmpKindCache < 0) {
+            CmpKind k = CmpKind::None;
+            if (isCondCtrl() && isDirectCtrl()) {
+                const std::string m(mnemonic);
+                if (m == "beq" || m == "c_beqz")
+                    k = CmpKind::Eq;
+                else if (m == "bne" || m == "c_bnez")
+                    k = CmpKind::Ne;
+                else if (m == "blt")
+                    k = CmpKind::Lt;
+                else if (m == "bge")
+                    k = CmpKind::Ge;
+                else if (m == "bltu")
+                    k = CmpKind::Ltu;
+                else if (m == "bgeu")
+                    k = CmpKind::Geu;
+            }
+            cmpKindCache = (int8_t)k;
+        }
+        return (CmpKind)cmpKindCache;
+    }
 
     void
     advancePC(PCStateBase &pc) const override
