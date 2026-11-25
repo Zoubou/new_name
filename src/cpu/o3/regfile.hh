@@ -178,20 +178,26 @@ class PhysRegFile
         const RegClassType type = phys_reg->classValue();
         const RegIndex idx = phys_reg->index();
 
-        Tick duration = curTick() - phys_reg->getLastTick();
-        phys_reg->addACETicks(duration);
-        phys_reg->addInstTypeAceTicks(instTypes, duration);
+        if (!(instTypes & PhysRegId::InstTypeForward)) {
+            instTypes = PhysRegId::normalizeInstTypes(instTypes);
 
-        phys_reg->setTick(curTick());
-        phys_reg->setLastReadTick(curTick());
-        phys_reg->setEventRead();
+            Tick duration = curTick() - phys_reg->getLastTick();
+            phys_reg->addACETicks(duration);
+            phys_reg->addInstTypeAceTicks(instTypes, duration);
+            phys_reg->addInstTypeReads(instTypes);
 
-        if (!(instTypes & (PhysRegId::InstTypeAnd | PhysRegId::InstTypeOr |
-                           PhysRegId::InstTypeShift |
-                           PhysRegId::InstTypeControl))) {
-            phys_reg->setHasBeenRead(true);
-            size_t regBits = phys_reg->regClass().regBytes() * 8;
-            phys_reg->addTotalAceValue(duration * regBits);
+            phys_reg->setTick(curTick());
+            phys_reg->setLastReadTick(curTick());
+            phys_reg->setEventRead();
+
+            if (!(instTypes & (PhysRegId::InstTypeAnd | PhysRegId::InstTypeOr |
+                              PhysRegId::InstTypeShift |
+                              PhysRegId::InstTypeBranch))) {
+                phys_reg->setHasBeenRead(true);
+                size_t regBits = phys_reg->regClass().regBytes() * 8;
+                phys_reg->addTotalAceValue(duration * regBits);
+                phys_reg->addInstTypeAceValue(instTypes, duration * regBits);
+            }
         }
 
         RegVal val;
@@ -229,20 +235,27 @@ class PhysRegFile
 
         if (type == VecRegClass || type == VecPredRegClass ||
             type == MatRegClass) {
-            Tick duration = curTick() - phys_reg->getLastTick();
-            phys_reg->addACETicks(duration);
-            phys_reg->addInstTypeAceTicks(instTypes, duration);
 
-            phys_reg->setTick(curTick());
-            phys_reg->setLastReadTick(curTick());
-            phys_reg->setEventRead();
+            if (!(instTypes & PhysRegId::InstTypeForward)) {
+                Tick duration = curTick() - phys_reg->getLastTick();
+                phys_reg->addACETicks(duration);
+                phys_reg->addInstTypeAceTicks(instTypes, duration);
+                phys_reg->addInstTypeReads(instTypes);
 
-            if (!(instTypes & (PhysRegId::InstTypeAnd | PhysRegId::InstTypeOr |
-                               PhysRegId::InstTypeShift |
-                               PhysRegId::InstTypeControl))) {
-                phys_reg->setHasBeenRead(true);
-                size_t regBits = phys_reg->regClass().regBytes() * 8;
-                phys_reg->addTotalAceValue(duration * regBits);
+                phys_reg->setTick(curTick());
+                phys_reg->setLastReadTick(curTick());
+                phys_reg->setEventRead();
+
+                if (!(instTypes &
+                      (PhysRegId::InstTypeAnd | PhysRegId::InstTypeOr |
+                       PhysRegId::InstTypeShift |
+                       PhysRegId::InstTypeBranch))) {
+                    phys_reg->setHasBeenRead(true);
+                    size_t regBits = phys_reg->regClass().regBytes() * 8;
+                    phys_reg->addTotalAceValue(duration * regBits);
+                    phys_reg->addInstTypeAceValue(instTypes,
+                                                  duration * regBits);
+                }
             }
         }
 
@@ -388,6 +401,15 @@ class PhysRegFile
         }
     }
 
+    void
+    forwardAce(PhysRegIdPtr from, PhysRegIdPtr to)
+    {
+        if (from == to)
+            return;
+        to->setTick(from->getLastTick());
+        to->setHasBeenRead(from->getHasBeenRead());
+    }
+
     struct RegFileStats : public statistics::Group
     {
         RegFileStats(statistics::Group *parent, PhysRegFile *_rf);
@@ -397,7 +419,7 @@ class PhysRegFile
         PhysRegFile *rf;
         statistics::Vector totalAceTicks;
         statistics::Vector totalResidencyTicks;
-        statistics::Vector instTypeAceTicks;
+        statistics::Vector2d instTypeAceTicks;
         statistics::Vector numRegs;
         statistics::Vector totalAceValue;
         statistics::Vector numBits;
@@ -406,6 +428,18 @@ class PhysRegFile
         statistics::Scalar tddInsts;
         statistics::Vector refundedAceValue;
         statistics::Formula AVFNoDead;
+        statistics::Vector maskSavedAceValue;
+        statistics::Formula AVFNoMask;
+        statistics::Formula AVFLifetimeOnly;
+        statistics::Vector maskSavedAnd;
+        statistics::Vector maskSavedOr;
+        statistics::Vector maskSavedShift;
+        statistics::Vector2d instTypeReads;
+        statistics::Vector2d instTypeAceValue;
+        statistics::Vector2d instTypeMaskedValue;
+        statistics::Vector2d instTypeDeadValue;
+        statistics::Vector instTypeCommitted;
+        statistics::Vector maskSavedBranch;
 
     } regFileStats;
 };
