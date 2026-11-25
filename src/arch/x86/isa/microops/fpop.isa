@@ -233,7 +233,7 @@ let {{
         cond_check = "true"
         else_code = ";"
         is_intalu_flag_init = ""
-        is_floatalu_flag_init = "flags[IsFloatAlu] = true;"
+        is_floatalu_flag_init = ""
         op_class = "FloatAddOp"
 
         def __init__(self, *ops, spm=0,
@@ -311,8 +311,8 @@ let {{
         cond_check = "checkCondition(ccFlagBits | cfofBits | dfBit | \
                                      ecfBit | ezfBit, src1)"
         op_class = 'IntAluOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = false;"
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_floatalu_flag_init = ""
+        is_intalu_flag_init = ""
 
 
     class Xorfp(Fp3Op):
@@ -482,8 +482,8 @@ let {{
     class Pop87(Fp0Op):
         code = ''
         op_class = 'IntAluOp'
-        is_floatalu_flag_init = "flags[IsFloatAlu] = false;"
-        is_intalu_flag_init = "flags[IsIntAlu] = true;"
+        is_floatalu_flag_init = ""
+        is_intalu_flag_init = ""
         def __init__(self):
             super().__init__(spm=1)
 }};
