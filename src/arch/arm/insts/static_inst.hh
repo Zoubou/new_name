@@ -150,6 +150,17 @@ class ArmStaticInst : public StaticInst
 
     ExtMachInst machInst;
 
+    /** Is source slot 'idx' the integer architectural register 'arch'?
+     *  (An XZR operand has no source slot: couldBeZero() -> RegId().) */
+    bool
+    srcSlotIs(int idx, RegIndex arch) const
+    {
+        if (idx < 0 || idx >= numSrcRegs())
+            return false;
+        const RegId &r = srcRegIdx(idx);
+        return r.is(IntRegClass) && r.index() == arch;
+    }
+
     // Constructor
     ArmStaticInst(const char *mnem, ExtMachInst _machInst,
                   OpClass __opClass)
@@ -571,6 +582,16 @@ class ArmStaticInst : public StaticInst
     getIntWidth() const
     {
         return intWidth;
+    }
+
+    /** AArch64: 32 for W forms, 64 for X forms (AArch32: 32). */
+    unsigned getOperandBits() const override { return intWidth; }
+
+    /** Register-specified shifts use the count modulo the datasize. */
+    RegVal
+    effectiveShiftCount(RegVal raw) const override
+    {
+        return raw & (intWidth - 1);
     }
 
     /** Returns the byte size of current instruction */
