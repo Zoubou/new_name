@@ -439,18 +439,27 @@ class PhysRegId : private RegId
 
     enum InstTypeFlag : uint16_t
     {
-        InstTypeIntAlu    = 0x01,
-        InstTypeFloatAlu   = 0x02,
-        InstTypeVectorAlu  = 0x04,
-        InstTypeLoad    = 0x08,
-        InstTypeStore   = 0x10,
-        InstTypeControl = 0x20,
-        InstTypeLogical = 0x40,
-        InstTypeAnd     = 0x80,
-        InstTypeOr      = 0x100,
-        InstTypeShift   = 0x200,
-        InstTypeNum = 11
-    };
+        InstTypeLoad      = 0x01,
+        InstTypeStore     = 0x02,
+        InstTypeLogical   = 0x04,
+        InstTypeAnd       = 0x08,
+        InstTypeOr        = 0x10,
+        InstTypeShift     = 0x20,
+        InstTypeBranch    = 0x40,    // bucket: conditional branches
+        InstTypeOther     = 0x80,
+        InstTypeAll       = 0x100,
+        InstTypeNum       = 9,
+        InstTypeForward   = 0x4000,
+        InstTypeControl   = 0x8000   // routing: every control transfer
+            };
+
+    static uint16_t
+    normalizeInstTypes(uint16_t t)
+    {
+        if (!(t & ((1u << InstTypeNum) - 1)))
+            t |= InstTypeOther | InstTypeAll;
+        return t;
+    }
 
   private:
     RegIndex flatIdx;
@@ -464,6 +473,8 @@ class PhysRegId : private RegId
     Tick ACETicks;
     Tick fillTimeTick;
     int64_t totalAceValue;
+    int64_t maskSavedAceValue;
+    int64_t maskSavedByType[4];
     enum Events
     {
         idle,
@@ -474,8 +485,16 @@ class PhysRegId : private RegId
     };
     enum Events lastEvent;
     Tick instTypeAceTicks[InstTypeNum];
+    Tick instTypeReads[InstTypeNum];
+    int64_t instTypeAceValue[InstTypeNum];
+    int64_t instTypeMaskSaved[InstTypeNum];
     bool hasBeenRead;
 
+    bool committedRead;
+    int64_t stashedSrcAceValue[CCRegClass + 1];
+    std::string producerOpcode = "unknown";
+    int producerNumSrcs = 0;
+    uint64_t producerSeqNum = 0;
   public:
     explicit PhysRegId()
         : RegId(invalidRegClass, -1),
@@ -487,9 +506,16 @@ class PhysRegId : private RegId
           ACETicks(0),
           fillTimeTick(0),
           totalAceValue(0),
+          maskSavedAceValue(0),
+          maskSavedByType{},
           lastEvent(idle),
           instTypeAceTicks{},
-          hasBeenRead(false)
+          instTypeReads{},
+          instTypeAceValue{},
+          instTypeMaskSaved{},
+          hasBeenRead(false),
+          committedRead(false),
+          stashedSrcAceValue{}
     {}
 
     /** Scalar PhysRegId constructor. */
@@ -505,9 +531,16 @@ class PhysRegId : private RegId
           ACETicks(0),
           fillTimeTick(0),
           totalAceValue(0),
+          maskSavedAceValue(0),
+          maskSavedByType{},
           lastEvent(idle),
           instTypeAceTicks{},
-          hasBeenRead(false)
+          instTypeReads{},
+          instTypeAceValue{},
+          instTypeMaskSaved{},
+          hasBeenRead(false),
+          committedRead(false),
+          stashedSrcAceValue{}
     {}
 
     /** Visible RegId methods */
@@ -613,6 +646,12 @@ class PhysRegId : private RegId
     }
 
     void
+    resetAceTicks()
+    {
+        ACETicks = 0;
+    }
+
+    void
     setAceTicks(Tick t)
     {
         ACETicks = t;
@@ -653,6 +692,34 @@ class PhysRegId : private RegId
         totalAceValue = 0;
     }
 
+    void
+    addMaskSavedAceValue(int64_t val, int type = -1)
+    {
+        maskSavedAceValue += val;
+        if (type >= 0 && type < 4)
+            maskSavedByType[type] += val;
+    }
+
+    int64_t
+    getMaskSavedAceValue() const
+    {
+        return maskSavedAceValue;
+    }
+
+    int64_t
+    getMaskSavedAceValueByType(int type) const
+    {
+        return maskSavedByType[type];
+    }
+
+    void
+    resetMaskSavedAceValue()
+    {
+        maskSavedAceValue = 0;
+        for (int i = 0; i < 4; i++)
+            maskSavedByType[i] = 0;
+    }
+
     void setEventFill(){ lastEvent = fill; }
     void setEventWrite(){ lastEvent = write; }
     void setEventRead(){ lastEvent = read; }
@@ -674,13 +741,42 @@ class PhysRegId : private RegId
         }
     }
 
-    Tick getInstTypeAceTicks(int i) const {
-        return instTypeAceTicks[i];
+    Tick getInstTypeAceTicks(int i) const { return instTypeAceTicks[i]; }
+
+    void addInstTypeReads(uint16_t instType) {
+        for (int i = 0; i < InstTypeNum; i++) {
+            if (instType & (1 << i))
+                instTypeReads[i]++;
+        }
     }
 
+    Tick getInstTypeReads(int i) const { return instTypeReads[i]; }
+
+    void addInstTypeAceValue(uint16_t instType, int64_t v) {
+        for (int i = 0; i < InstTypeNum; i++) {
+            if (instType & (1 << i))
+                instTypeAceValue[i] += v;
+        }
+    }
+
+    int64_t getInstTypeAceValue(int i) const { return instTypeAceValue[i]; }
+
+    void addInstTypeMaskSaved(uint16_t instType, int64_t v) {
+        for (int i = 0; i < InstTypeNum; i++) {
+            if (instType & (1 << i))
+                instTypeMaskSaved[i] += v;
+        }
+    }
+
+    int64_t getInstTypeMaskSaved(int i) const { return instTypeMaskSaved[i]; }
+
     void resetInstTypeAceTicks() {
-        for (int i = 0; i < InstTypeNum; i++)
+        for (int i = 0; i < InstTypeNum; i++) {
             instTypeAceTicks[i] = 0;
+            instTypeReads[i] = 0;
+            instTypeAceValue[i] = 0;
+            instTypeMaskSaved[i] = 0;
+        }
     }
 
     bool getHasBeenRead() const {
@@ -690,6 +786,39 @@ class PhysRegId : private RegId
     void setHasBeenRead(bool has_been_read) {
         hasBeenRead = has_been_read;
     }
+
+    void setCommittedRead() { committedRead = true; }
+
+    bool getCommittedRead() const { return committedRead; }
+
+    void addStashedSrcAce(RegClassType rClass, int64_t val) {
+        if (rClass <= CCRegClass) {
+            stashedSrcAceValue[rClass] += val;
+        }
+    }
+
+    int64_t getStashedSrcAce(RegClassType rClass) const {
+        if (rClass <= CCRegClass) {
+            return stashedSrcAceValue[rClass];
+        }
+        return 0;
+    }
+
+    void resetDeadInstTracking() {
+        committedRead = false;
+        for (int i = 0; i <= CCRegClass; i++) {
+            stashedSrcAceValue[i] = 0;
+        }
+    }
+    void setProducerInfo(std::string opcode, int num_srcs, uint64_t seq) {
+        producerOpcode = opcode;
+        producerNumSrcs = num_srcs;
+        producerSeqNum = seq; // Stamp the sequence number!
+    }
+
+    std::string getProducerOpcode() const { return producerOpcode; }
+    int getProducerNumSrcs() const { return producerNumSrcs; }
+    uint64_t getProducerSeqNum() const { return producerSeqNum; }
 };
 
 using PhysRegIdPtr = PhysRegId*;
