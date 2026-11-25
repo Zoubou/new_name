@@ -261,7 +261,7 @@ decode QUADRANT default Unknown::unknown() {
                     }
                     // The MSB can never be 1, hence no need to sign ext.
                     Rp1 = rvZext(Rp1) >> imm;
-                }}, uint64_t);
+                }}, uint64_t, IsLogical, IsShift);
                 0x1: c_srai({{
                     imm = CIMM5 | (CIMM1 << 5);
                 }}, {{
@@ -273,7 +273,7 @@ decode QUADRANT default Unknown::unknown() {
                         // C.SRAI64, HINT for RV32/RV64
                     }
                     Rp1_sd = rvSext(Rp1_sd) >> imm;
-                }}, uint64_t);
+                }}, uint64_t, IsLogical, IsShift);
                 0x2: c_andi({{
                     imm = CIMM5;
                     if (CIMM1 > 0)
@@ -369,7 +369,7 @@ decode QUADRANT default Unknown::unknown() {
             }
             // RC1 == 0 is HINT
             Rc1 = rvSext(Rc1 << imm);
-        }}, uint64_t);
+        }}, uint64_t, IsLogical, IsShift);
         format CompressedLoad {
             0x1: decode ENABLE_ZCD {
                 0x1: c_fldsp({{
@@ -1451,7 +1451,7 @@ decode QUADRANT default Unknown::unknown() {
                                     "shmat[5] != 0", machInst);
                         }
                         Rd = rvSext(Rs1 << imm);
-                    }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
+                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical, IsShift);
                     0x01: decode RVTYPE {
                         0x0: zip({{
                             Rd_sw = _rvk_emu_zip_32(Rs1_sw);
@@ -1524,7 +1524,7 @@ decode QUADRANT default Unknown::unknown() {
                         }
                         uint64_t index = imm & rvSelect(32 - 1, 64 - 1);
                         Rd = rvSext(Rs1 & (~(UINT64_C(1) << index)));
-                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical, IsAnd);
+                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical);
                     0x0d: binvi({{
                         if (rvSelect((bool)SHAMT6BIT5, false)) {
                             return std::make_shared<IllegalInstFault>(
@@ -1578,7 +1578,7 @@ decode QUADRANT default Unknown::unknown() {
                                     "shmat[5] != 0", machInst);
                         }
                         Rd = rvSext(rvZext(Rs1) >> imm);
-                    }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
+                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical, IsShift);
                     0x1: decode RVTYPE {
                         0x0: unzip({{
                             Rd_sw = _rvk_emu_unzip_32(Rs1_sw);
@@ -1595,14 +1595,14 @@ decode QUADRANT default Unknown::unknown() {
                         result |= (Rs1<55:48> ? UINT64_C(0xff) : 0x0) << 48;
                         result |= (Rs1<63:56> ? UINT64_C(0xff) : 0x0) << 56;
                         Rd = rvSext(result);
-                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical, IsOr);
+                    }}, uint64_t, {{ imm = SHAMT6; }});
                     0x8: srai({{
                         if (rvSelect((bool)SHAMT6BIT5, false)) {
                             return std::make_shared<IllegalInstFault>(
                                     "shmat[5] != 0", machInst);
                         }
                         Rd_sd = rvSext(Rs1_sd) >> imm;
-                    }}, imm_type = uint64_t, imm_code = {{ imm = SHAMT6; }});
+                    }}, uint64_t, {{ imm = SHAMT6; }}, IsLogical, IsShift);
                     0x9: bexti({{
                         if (rvSelect((bool)SHAMT6BIT5, false)) {
                             return std::make_shared<IllegalInstFault>(
@@ -1693,8 +1693,8 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: decode FS3 {
                         0x0: slliw({{
                             Rd_sd = Rs1_sw << imm;
-                        }}, imm_type = uint64_t,
-                        imm_code = {{ imm = SHAMT5; }});
+                        }}, uint64_t,
+                        {{ imm = SHAMT5; }}, IsLogical, IsShift);
                         0x1: slli_uw({{
                             Rd = ((uint64_t)(Rs1_uw)) << imm;
                         }}, imm_type = uint64_t,
@@ -1714,12 +1714,12 @@ decode QUADRANT default Unknown::unknown() {
                     0x5: decode FS3 {
                         0x0: srliw({{
                             Rd_sd = (int32_t)(Rs1_uw >> imm);
-                        }}, imm_type = uint64_t,
-                        imm_code = {{ imm = SHAMT5; }});
+                        }}, uint64_t,
+                        {{ imm = SHAMT5; }}, IsLogical, IsShift);
                         0x8: sraiw({{
                             Rd_sd = Rs1_sw >> imm;
-                        }}, imm_type = uint64_t,
-                        imm_code = {{ imm = SHAMT5; }});
+                        }}, uint64_t,
+                        {{ imm = SHAMT5; }}, IsLogical, IsShift);
                         0xc: roriw({{
                             Rd = (int32_t) ((Rs1_uw >> imm)
                                 | (Rs1_uw << ((32 - imm) & (32 - 1))));
@@ -2124,7 +2124,7 @@ decode QUADRANT default Unknown::unknown() {
                                       uint32_t new_data = mem_data | a;
                                       *b = htole(new_data);
                                   });
-                }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=[IsLogical,IsOr]);
+                }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=[IsLogical]);
                 0xc: AtomicMemOp::amoand_w({{
                     Rd_sd = Mem_sw;
                 }}, {{
@@ -2135,7 +2135,7 @@ decode QUADRANT default Unknown::unknown() {
                                       uint32_t new_data = mem_data & a;
                                       *b = htole(new_data);
                                   });
-                }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=[IsLogical,IsAnd]);
+                }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=[IsLogical]);
                 0x10: AtomicMemOp::amomin_w({{
                     Rd_sd = Mem_sw;
                 }}, {{
@@ -2231,7 +2231,7 @@ decode QUADRANT default Unknown::unknown() {
                                          *b = htole(new_data);
                                      });
                     }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=
-                        [IsLogical,IsOr]);
+                        [IsLogical]);
                     0xc: AtomicMemOp::amoand_d({{
                         Rd_sd = Mem_sd;
                     }}, {{
@@ -2243,7 +2243,7 @@ decode QUADRANT default Unknown::unknown() {
                                          *b = htole(new_data);
                                      });
                     }}, mem_flags=ATOMIC_RETURN_OP, inst_flags=
-                        [IsLogical,IsAnd]);
+                        [IsLogical]);
                     0x10: AtomicMemOp::amomin_d({{
                         Rd_sd = Mem_sd;
                     }}, {{
@@ -2416,7 +2416,7 @@ decode QUADRANT default Unknown::unknown() {
                 0x1: decode FUNCT7 {
                     0x0: sll({{
                         Rd = rvSext(Rs1 << rvSelect(Rs2<4:0>, Rs2<5:0>));
-                    }});
+                    }}, IsLogical, IsShift);
                     0x1: mulh({{
                         if (machInst.rv_type == RV32) {
                             Rd_sd = mulh<int32_t>(Rs1_sd, Rs2_sd);
@@ -2440,7 +2440,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x24: bclr({{
                         Rs2 &= rvSelect(32 - 1, 64 - 1);
                         Rd = rvSext(Rs1 & (~(UINT64_C(1) << Rs2)));
-                    }}, IsLogical, IsAnd);
+                    }}, IsLogical);
                     0x30: rol({{
                         uint64_t xlen = rvSelect(32, 64);
                         int shamt = Rs2 & (xlen - 1);
@@ -2548,7 +2548,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x0: srl({{
                         Rd = rvSext(rvZext(Rs1) >>
                                     rvSelect(Rs2<4:0>, Rs2<5:0>));
-                    }});
+                    }}, IsLogical, IsShift);
                     0x1: divu({{
                         if (machInst.rv_type == RV32) {
                             Rd = (int32_t)divu<uint32_t>(Rs1, Rs2);
@@ -2561,7 +2561,7 @@ decode QUADRANT default Unknown::unknown() {
                     }});
                     0x20: sra({{
                         Rd = rvSext(Rs1_sd) >> rvSelect(Rs2<4:0>, Rs2<5:0>);
-                    }});
+                    }}, IsLogical, IsShift);
                     0x5: minu({{
                         Rd = rvSext(std::min(rvZext(Rs1), rvZext(Rs2)));
                     }});
@@ -2650,7 +2650,7 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: decode FUNCT7 {
                         0x0: sllw({{
                             Rd_sd = Rs1_sw << Rs2<4:0>;
-                        }});
+                        }}, IsLogical, IsShift);
                         0x30: rolw({{
                             int shamt = Rs2 & (32 - 1);
                             Rd = (int32_t) ((Rs1_uw << shamt)
@@ -2676,13 +2676,13 @@ decode QUADRANT default Unknown::unknown() {
                     0x5: decode FUNCT7 {
                         0x0: srlw({{
                             Rd_sd = (int32_t)(Rs1_uw >> Rs2<4:0>);
-                        }});
+                        }}, IsLogical, IsShift);
                         0x1: divuw({{
                             Rd = sext<32>(divu<uint32_t>(Rs1, Rs2));
                         }}, IntDivOp);
                         0x20: sraw({{
                             Rd_sd = Rs1_sw >> Rs2<4:0>;
-                        }});
+                        }}, IsLogical, IsShift);
                         0x30: rorw({{
                             int shamt = Rs2 & (32 - 1);
                             Rd = (int32_t) ((Rs1_uw >> shamt)
@@ -3848,7 +3848,7 @@ decode QUADRANT default Unknown::unknown() {
                 format VectorIntFormat {
                     0x25: vsll_vv({{
                         Vd_vu[i] = Vs2_vu[i] << (Vs1_vu[i] & (sew - 1));
-                    }}, OPIVV, SimdShiftOp);
+                    }}, OPIVV, SimdShiftOp, IsLogical, IsShift);
                     0x28: vsrl_vv({{
                         Vd_vu[i] = Vs2_vu[i] >> (Vs1_vu[i] & (sew - 1));
                     }}, OPIVV, SimdShiftOp);
@@ -4345,11 +4345,11 @@ decode QUADRANT default Unknown::unknown() {
                     0x1: vredand_vs({{
                         Vd_vi[0] =
                             reduce_loop(std::bit_and<vi>(), Vs1_vi, Vs2_vi);
-                    }}, OPMVV, SimdReduceAluOp, IsLogical, IsAnd);
+                    }}, OPMVV, SimdReduceAluOp, IsLogical);
                     0x2: vredor_vs({{
                         Vd_vi[0] =
                             reduce_loop(std::bit_or<vi>(), Vs1_vi, Vs2_vi);
-                    }}, OPMVV, SimdReduceAluOp, IsLogical, IsOr);
+                    }}, OPMVV, SimdReduceAluOp, IsLogical);
                     0x3: vredxor_vs({{
                         Vd_vi[0] =
                             reduce_loop(std::bit_xor<vi>(), Vs1_vi, Vs2_vi);
@@ -4882,10 +4882,10 @@ decode QUADRANT default Unknown::unknown() {
                 format VectorIntFormat {
                     0x25: vsll_vi({{
                         Vd_vu[i] = Vs2_vu[i] << ((vu)SIMM5 & (sew - 1) & 0x1f);
-                    }}, OPIVI, SimdShiftOp);
+                    }}, OPIVI, SimdShiftOp, IsLogical, IsShift);
                     0x28: vsrl_vi({{
                         Vd_vu[i] = Vs2_vu[i] >> ((vu)SIMM5 & (sew - 1) & 0x1f);
-                    }}, OPIVI, SimdShiftOp);
+                    }}, OPIVI, SimdShiftOp, IsLogical, IsShift);
                     0x2a: vssrl_vi({{
                         int sh = SIMM5 & (vtype_SEW(vtype) - 1);
                         __uint128_t res = Vs2_vu[i];
@@ -4897,7 +4897,7 @@ decode QUADRANT default Unknown::unknown() {
                     }}, OPIVI, SimdShiftOp);
                     0x29: vsra_vi({{
                         Vd_vi[i] = Vs2_vi[i] >> ((vu)SIMM5 & (sew - 1) & 0x1f);
-                    }}, OPIVI, SimdShiftOp);
+                    }}, OPIVI, SimdShiftOp, IsLogical, IsShift);
                     0x2b: vssra_vi({{
                         int sh = SIMM5 & (sew - 1);
                         __int128_t val = Vs2_vi[i];
@@ -5234,13 +5234,13 @@ decode QUADRANT default Unknown::unknown() {
                 format VectorIntFormat {
                     0x25: vsll_vx({{
                         Vd_vu[i] = Vs2_vu[i] << (Rs1_vu & (sew - 1));
-                    }}, OPIVX, SimdShiftOp);
+                    }}, OPIVX, SimdShiftOp, IsLogical, IsShift);
                     0x28: vsrl_vx({{
                         Vd_vu[i] = Vs2_vu[i] >> (Rs1_vu & (sew - 1));
-                    }}, OPIVX, SimdShiftOp);
+                    }}, OPIVX, SimdShiftOp, IsLogical, IsShift);
                     0x29: vsra_vx({{
                         Vd_vi[i] = Vs2_vi[i] >> (Rs1_vu & (sew - 1));
-                    }}, OPIVX, SimdShiftOp);
+                    }}, OPIVX, SimdShiftOp, IsLogical, IsShift);
                     0x2a: vssrl_vx({{
                         int sh = Rs1_vu & (sew - 1);
                         __uint128_t val = Vs2_vu[i];
