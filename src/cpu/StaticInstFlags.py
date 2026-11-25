@@ -63,8 +63,6 @@ class StaticInstFlags(Enum):
         "IsVector",  # References Vector regs.
         "IsVectorElem",  # References Vector reg elems.
         "IsMatrix",  # References Matrix regs.
-        "IsIntAlu",  # Is an integer ALU instruction.
-        "IsFloatAlu",  # Is a floating point ALU instruction.
         "IsLoad",  # Reads from memory (load or prefetch).
         "IsStore",  # Writes to memory.
         "IsAtomic",  # Does atomic RMW to memory.
@@ -84,7 +82,6 @@ class StaticInstFlags(Enum):
         "IsAnd",  # Logical AND instruction
         "IsOr",  # Logical OR instruction
         "IsShift",  # Shift instruction (logical or arithmetic)
-        "IsCmp",  # Compare instruction (sets flags but doesn't write reg)
         "IsSerializeBefore",
         "IsSerializeAfter",
         "IsWriteBarrier",  # Is a write barrier
