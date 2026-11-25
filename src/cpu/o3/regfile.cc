@@ -75,24 +75,65 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
       ADD_STAT(refundedAceValue, statistics::units::Count::get(),
                "ACE bit-ticks removed by dead-instruction analysis"),
       ADD_STAT(AVFNoDead, statistics::units::Ratio::get(),
-               "Register AVF before the dead-instruction refund")
+               "Register AVF before the dead-instruction refund"),
+      ADD_STAT(maskSavedAceValue, statistics::units::Count::get(),
+               "ACE bit-ticks removed by logical masking"),
+      ADD_STAT(AVFNoMask, statistics::units::Ratio::get(),
+               "Register AVF with logical masking switched off (exact when "
+               "dead-instruction tracking is off)"),
+      ADD_STAT(AVFLifetimeOnly, statistics::units::Ratio::get(),
+               "Register AVF with neither logical masking nor the "
+               "dead-instruction refund"),
+      ADD_STAT(maskSavedAnd, statistics::units::Count::get(),
+               "ACE bit-ticks removed by masking of AND reads"),
+      ADD_STAT(maskSavedOr, statistics::units::Count::get(),
+               "ACE bit-ticks removed by masking of OR reads"),
+      ADD_STAT(maskSavedShift, statistics::units::Count::get(),
+               "ACE bit-ticks removed by masking of shift reads"),
+      ADD_STAT(instTypeReads, statistics::units::Count::get(),
+               "Register reads by consumer instruction type and register "
+               "class"),
+      ADD_STAT(instTypeAceValue, statistics::units::Count::get(),
+               "ACE bit-ticks credited to reads of each consumer type, after "
+               "masking and the dead-instruction refund"),
+      ADD_STAT(instTypeMaskedValue, statistics::units::Count::get(),
+               "ACE bit-ticks removed by logical masking, by consumer type"),
+      ADD_STAT(instTypeDeadValue, statistics::units::Count::get(),
+               "ACE bit-ticks refunded by dead-instruction analysis, by "
+               "consumer type"),
+      ADD_STAT(instTypeCommitted, statistics::units::Count::get(),
+               "Committed micro-ops by instruction type"),
+      ADD_STAT(maskSavedBranch, statistics::units::Count::get(),
+               "ACE bit-ticks removed by masking of branch reads")
 {
     const int NumRegClasses = CCRegClass + 1;
 
     totalAceTicks.init(NumRegClasses);
     totalResidencyTicks.init(NumRegClasses);
-    instTypeAceTicks.init(PhysRegId::InstTypeNum);
+    instTypeAceTicks.init(PhysRegId::InstTypeNum, NumRegClasses);
+    instTypeReads.init(PhysRegId::InstTypeNum, NumRegClasses);
+    instTypeAceValue.init(PhysRegId::InstTypeNum, NumRegClasses);
+    instTypeMaskedValue.init(PhysRegId::InstTypeNum, NumRegClasses);
+    instTypeDeadValue.init(PhysRegId::InstTypeNum, NumRegClasses);
+    instTypeCommitted.init(PhysRegId::InstTypeNum);
     numRegs.init(NumRegClasses);
     totalAceValue.init(NumRegClasses);
     numBits.init(NumRegClasses);
     refundedAceValue.init(NumRegClasses);
-
+    maskSavedAceValue.init(NumRegClasses);
+    maskSavedAnd.init(NumRegClasses);
+    maskSavedOr.init(NumRegClasses);
+    maskSavedShift.init(NumRegClasses);
+    maskSavedBranch.init(NumRegClasses);
     const char *reg_names[] = {"Int",     "Float", "Vec", "VecElem",
                                "VecPred", "Mat",   "CC",  "Misc"};
 
-    const char *inst_type_names[] = {"intAlu", "floatAlu", "vecAlu", "Load",
-                                     "Store", "Branch", "Logical",
-                                     "And", "Or", "Shift"};
+    const char *inst_type_names[] = {"Load", "Store", "Logical", "And",
+                                     "Or", "Shift", "Branch", "Other", "All"};
+    static_assert(static_cast<int>(sizeof(inst_type_names) /
+                                   sizeof(char *)) ==
+                    static_cast<int>(PhysRegId::InstTypeNum),
+                    "inst_type_names must match PhysRegId::InstTypeNum");
 
     for (int i = 0; i < NumRegClasses; ++i) {
         if (i < (sizeof(reg_names) / sizeof(char *))) {
@@ -104,14 +145,29 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
             AVF.subname(i, reg_names[i]);
             refundedAceValue.subname(i, reg_names[i]);
             AVFNoDead.subname(i, reg_names[i]);
+            maskSavedAceValue.subname(i, reg_names[i]);
+            AVFNoMask.subname(i, reg_names[i]);
+            AVFLifetimeOnly.subname(i, reg_names[i]);
+            maskSavedAnd.subname(i, reg_names[i]);
+            maskSavedOr.subname(i, reg_names[i]);
+            maskSavedShift.subname(i, reg_names[i]);
+            maskSavedBranch.subname(i, reg_names[i]);
         }
     }
 
     for (int i = 0; i < PhysRegId::InstTypeNum; ++i) {
-        if (i < (sizeof(inst_type_names) / sizeof(char *))) {
-            instTypeAceTicks.subname(i, inst_type_names[i]);
-        }
+        instTypeAceTicks.subname(i, inst_type_names[i]);
+        instTypeReads.subname(i, inst_type_names[i]);
+        instTypeAceValue.subname(i, inst_type_names[i]);
+        instTypeMaskedValue.subname(i, inst_type_names[i]);
+        instTypeDeadValue.subname(i, inst_type_names[i]);
+        instTypeCommitted.subname(i, inst_type_names[i]);
     }
+    instTypeAceTicks.ysubnames(reg_names);
+    instTypeReads.ysubnames(reg_names);
+    instTypeAceValue.ysubnames(reg_names);
+    instTypeMaskedValue.ysubnames(reg_names);
+    instTypeDeadValue.ysubnames(reg_names);
 
     // Element-wise vector division for the formula
     AVF = totalAceValue / (numRegs * numBits * simTicks);
@@ -119,17 +175,36 @@ PhysRegFile::RegFileStats::RegFileStats(statistics::Group *parent,
     AVFNoDead = (totalAceValue + refundedAceValue) /
                 (numRegs * numBits * simTicks);
     AVFNoDead.precision(6);
+    AVFNoMask = (totalAceValue + maskSavedAceValue) /
+                (numRegs * numBits * simTicks);
+    AVFNoMask.precision(6);
+    AVFLifetimeOnly = (totalAceValue + refundedAceValue +
+                       maskSavedAceValue) /
+                      (numRegs * numBits * simTicks);
+    AVFLifetimeOnly.precision(6);
 
     // Hide zero entries to keep the stats file clean
     totalAceTicks.flags(statistics::nozero);
     totalResidencyTicks.flags(statistics::nozero);
-    instTypeAceTicks.flags(statistics::nozero);
+    instTypeAceTicks.flags(statistics::nozero | statistics::total);
+    instTypeReads.flags(statistics::nozero | statistics::total);
+    instTypeAceValue.flags(statistics::nozero | statistics::total);
+    instTypeMaskedValue.flags(statistics::nozero | statistics::total);
+    instTypeDeadValue.flags(statistics::nozero | statistics::total);
+    instTypeCommitted.flags(statistics::nozero);
     numRegs.flags(statistics::nozero);
     totalAceValue.flags(statistics::nozero);
     numBits.flags(statistics::nozero);
     AVF.flags(statistics::nozero | statistics::nonan);
     refundedAceValue.flags(statistics::nozero);
     AVFNoDead.flags(statistics::nozero | statistics::nonan);
+    maskSavedAceValue.flags(statistics::nozero);
+    AVFNoMask.flags(statistics::nozero | statistics::nonan);
+    AVFLifetimeOnly.flags(statistics::nozero | statistics::nonan);
+    maskSavedAnd.flags(statistics::nozero);
+    maskSavedOr.flags(statistics::nozero);
+    maskSavedShift.flags(statistics::nozero);
+    maskSavedBranch.flags(statistics::nozero);
 }
 
 void
