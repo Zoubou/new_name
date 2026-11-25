@@ -132,15 +132,89 @@ class StaticInst : public RefCounted, public StaticInstFlags
     }
     //@}
 
+    /**
+     * An immediate operand of the instruction.
+     * CONTRACT: 'value' is the exact 64-bit value the ALU combines with the
+     * other operand, i.e. AFTER the ISA's own sign- or zero-extension.
+     * 'bytes' is only the encoded width (informational); masking code must
+     * NOT assume any bits above it.
+     */
     struct ImmOperand
     {
         RegVal value;
-        size_t bytes;   // natural width: 1 for Imm8Op, 8 for Imm64Op
+        size_t bytes;
     };
 
-    virtual std::vector<ImmOperand> getImmediates() const {
-        return {};
-    }
+    virtual std::vector<ImmOperand> getImmediates() const { return {}; }
+
+    /** Width in bits of the integer operands the operation really uses
+     *  (e.g. 32 for a 32-bit ALU op).  0 means "the whole register". */
+    virtual unsigned getOperandBits() const { return 0; }
+
+    /** Width in bits of one SIMD lane; 0 if the op is not lane based. */
+    virtual unsigned getLaneBits() const { return 0; }
+
+    /** Logical masking: how a vector shift turns its count into a distance. */
+    enum class ShiftCountKind : uint8_t
+    {
+        ModWidth = 0,   // count modulo the lane width (RISC-V, default)
+        Saturating,     // count >= lane width gives 0 / sign (NEON imm, x86)
+        SignedByte      // low byte of the lane, signed; < 0 shifts
+                        // right (NEON USHL/SSHL)
+    };
+
+    struct ShiftSem
+    {
+        ShiftCountKind count = ShiftCountKind::ModWidth;
+        /** Right shifts are arithmetic (a distance >= width leaves the
+         *  sign bit instead of nothing). */
+        bool arith = false;
+    };
+
+    virtual ShiftSem getShiftSem() const { return ShiftSem{}; }
+
+    /** Number of bits of a vector register that really hold data (RISC-V:
+     *  VLEN).  0 = this instruction is not a lane-wise vector op. */
+    virtual unsigned getVecLiveBits() const { return 0; }
+
+    /** Shift amount the hardware really uses for a raw count operand
+     *  (e.g. count & 63).  Default: the raw value. */
+    virtual RegVal effectiveShiftCount(RegVal raw) const { return raw; }
+
+    enum class SrcRole : uint8_t
+    {
+        Data = 0,      // a real data operand
+        ShiftCount,    // the shift/rotate amount
+        Merge,         // old destination, read only to merge untouched bits
+        Flag,          // condition-code / flag input
+        InvertedData,   // data operand that is bitwise inverted (~a & b)
+        DoubleData
+    };
+
+    virtual SrcRole getSrcRole(int idx) const { return SrcRole::Data; }
+
+     /** Logical masking: kinds of pre-shift an instruction can apply to a
+     *  source operand before the AND / OR. */
+    enum class ShiftKind : uint8_t { None = 0, Lsl, Lsr, Asr, Ror };
+
+    struct PreShift
+    {
+        ShiftKind kind = ShiftKind::None;
+        unsigned amount = 0;
+    };
+
+    /** Does the instruction itself shift source slot 'idx' before the
+     *  AND / OR (ARM shifted-register form)?  Default: no. */
+    virtual PreShift getSrcPreShift(int idx) const { return PreShift{}; }
+
+    /** Logical masking of conditional branches: the comparison a branch
+     *  makes on its source operands (source slot 0 is the first operand,
+     *  slot 1 the second).  A branch with ONE source register (RISC-V
+     *  beqz / bnez) compares that register with zero.
+     *  None (the default) = not a maskable compare. */
+    enum class CmpKind : uint8_t { None = 0, Eq, Ne, Lt, Ge, Ltu, Geu };
+
+    virtual CmpKind getCmpKind() const { return CmpKind::None; }
 
     /// @name Flag accessors.
     /// These functions are used to access the values of the various
@@ -177,13 +251,10 @@ class StaticInst : public RefCounted, public StaticInstFlags
     bool isCondCtrl()     const { return flags[IsCondControl]; }
     bool isUncondCtrl()   const { return flags[IsUncondControl]; }
 
-    bool isIntAlu()      const { return flags[IsIntAlu]; }
-    bool isFloatAlu()     const { return flags[IsFloatAlu]; }
     bool isLogical()      const { return flags[IsLogical]; }
     bool isAnd()          const { return flags[IsAnd]; }
     bool isOr()           const { return flags[IsOr]; }
     bool isShift()        const { return flags[IsShift]; }
-    bool isCmp()          const { return flags[IsCmp]; }
 
     bool isSerializing()  const { return flags[IsSerializing] ||
                                       flags[IsSerializeBefore] ||
