@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "base/compiler.hh"
@@ -181,12 +182,11 @@ tddConsumerDead(const CPU *cpu, uint64_t seq)
 void
 tddRefundReads(CPU *cpu, TddNode &node)
 {
-    Tick last_live = 0;
-    bool any_live = false;
+    std::unordered_map<uint32_t, Tick> last_live;
     for (const auto &r : node.reads) {
         if (!tddConsumerDead(cpu, r.consumerSeq)) {
-            any_live = true;
-            last_live = std::max(last_live, r.tick);
+            Tick &t = last_live[r.reg];
+            t = std::max(t, r.tick);
         }
     }
 
@@ -194,13 +194,20 @@ tddRefundReads(CPU *cpu, TddNode &node)
     for (auto &r : node.reads) {
         if (r.refunded || !tddConsumerDead(cpu, r.consumerSeq))
             continue;
-        if (any_live && r.tick <= last_live)
+        auto ll = last_live.find(r.reg);
+        if (ll != last_live.end() && r.tick <= ll->second)
             continue;
 
         r.refunded = true;
         if (r.ace > 0) {
             stats.totalAceValue[r.cls] -= r.ace;
             stats.refundedAceValue[r.cls] += r.ace;
+            for (int t = 0; t < PhysRegId::InstTypeNum; t++) {
+                if (r.types & (1 << t)) {
+                    stats.instTypeAceValue[t][r.cls] -= r.ace;
+                    stats.instTypeDeadValue[t][r.cls] += r.ace;
+                }
+            }
             DPRINTF(ACEAnalysis, "   -> refund %ld ACE bit-ticks (class %d) "
                     "read by dead sn:%llu\n", r.ace, r.cls, r.consumerSeq);
         }
@@ -226,7 +233,6 @@ tddEvaluate(CPU *cpu, uint64_t start_seq)
             continue;
         TddNode &node = it->second;
 
-        // Value still lives in a register: more readers may still come.
         if (node.killedDests < node.numDests)
             continue;
 
@@ -248,7 +254,6 @@ tddEvaluate(CPU *cpu, uint64_t start_seq)
         tddRefundReads(cpu, node);
 
         if (newly_dead) {
-            // I no longer consume my sources: one live read less per edge.
             for (uint64_t pseq : node.parents) {
                 auto pit = cpu->tddGraph.find(pseq);
                 if (pit == cpu->tddGraph.end())
@@ -270,7 +275,6 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
     const uint64_t seq = inst->seqNum;
     const bool pred_true = inst->readPredicate();
 
-    // ---- 1. Which destinations were really renamed (and are trackable)? --
     std::vector<int> dests;
     bool has_misc_dest = false;
     for (int i = 0; i < (int)inst->numDestRegs(); i++) {
@@ -278,15 +282,10 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
         PhysRegIdPtr p = inst->prevDestIdx(i);
         if (!d)
             continue;
-        if (d->is(MiscRegClass))
-            has_misc_dest = true;
         if (p && !d->is(InvalidRegClass) && !d->is(MiscRegClass) && d != p)
             dests.push_back(i);
     }
 
-    // ---- 2. May this instruction ever be classified as dead? -------------
-    // Anything with an architectural side effect is always live.  Loads are
-    // treated as removable; add "|| inst->isLoad()" below to be conservative.
     const bool removable = pred_true && !dests.empty() && !has_misc_dest &&
         !inst->isControl() && !inst->isStore() &&
         !inst->isStoreConditional() && !inst->isAtomic() &&
@@ -297,8 +296,6 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
         !inst->isSyscall() && !inst->isUnverifiable() &&
         !inst->isDelayedCommit();
 
-    // A predicated-off instruction only forwards the old value (see
-    // DynInst::forwardOldRegs): it is a pass-through, not a producer.
     TddNode *node = nullptr;
     if (pred_true && !dests.empty()) {
         node = &cpu->tddGraph[seq];
@@ -309,7 +306,6 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
         cpu->tddWindow.push_back(seq);
     }
 
-    // ---- 3. Record my reads on the producers of my sources ---------------
     for (int i = 0; i < (int)inst->numSrcRegs(); i++) {
         PhysRegIdPtr s = inst->renamedSrcIdx(i);
         if (!s || s->is(InvalidRegClass) || s->is(MiscRegClass))
@@ -317,20 +313,22 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
 
         auto pit = cpu->tddGraph.find(s->getProducerSeqNum());
         if (pit == cpu->tddGraph.end())
-            continue;               // initial value or evicted: treat as live
+            continue;
 
         TddRead r;
         r.consumerSeq = seq;
         r.ace = inst->getSrcRegPendingAce(i);
         r.cls = s->classValue();
         r.tick = inst->getSrcRegReadTick(i);
+        r.types = inst->getInstTypeFlags();
+        const RegId &sid = inst->srcRegIdx(i);
+        r.reg = (uint32_t(sid.classValue()) << 16) | uint32_t(sid.index());
         pit->second.reads.push_back(r);
-        pit->second.liveReads++;    // live until proven dead
+        pit->second.liveReads++;
         if (node)
             node->parents.push_back(pit->first);
     }
 
-    // ---- 4. Stamp my dests, and kill the values I overwrite --------------
     std::vector<uint64_t> killed;
     for (int i : dests) {
         PhysRegIdPtr d = inst->renamedDestIdx(i);
@@ -343,7 +341,7 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
                 killed.push_back(kit->first);
             }
         } else {
-            // Value survives in the new register; it was not overwritten.
+
             d->setProducerInfo("", p->getProducerNumSrcs(),
                                p->getProducerSeqNum());
         }
@@ -351,7 +349,6 @@ tddOnCommit(CPU *cpu, const DynInstPtr &inst)
     for (uint64_t k : killed)
         tddEvaluate(cpu, k);
 
-    // ---- 5. Bound the memory of the shadow graph -------------------------
     while (cpu->tddWindow.size() > cpu->TDD_WINDOW_MAX_SIZE) {
         cpu->tddGraph.erase(cpu->tddWindow.front());
         cpu->tddWindow.pop_front();
@@ -1196,6 +1193,12 @@ Commit::commitInsts()
                     ->committedInstType[head_inst->opClass()]++;
                 stats.committedInstType[tid][head_inst->opClass()]++;
                 ppCommit->notify(head_inst);
+
+                const uint16_t t = head_inst->getInstTypeFlags();
+                auto &rs = cpu->getRegFile().regFileStats;
+                for (int i = 0; i < PhysRegId::InstTypeNum; i++)
+                    if (t & (1 << i))
+                        rs.instTypeCommitted[i]++;
 
                 if (trackDeadInsts)
                     tddOnCommit(cpu, head_inst);
