@@ -59,6 +59,7 @@
 #include "cpu/inst_seq.hh"
 #include "cpu/o3/cpu.hh"
 #include "cpu/o3/dyn_inst_ptr.hh"
+#include "cpu/o3/lane_ace.hh"
 #include "cpu/o3/lsq_unit.hh"
 #include "cpu/op_class.hh"
 #include "cpu/reg_class.hh"
@@ -74,6 +75,140 @@ class Packet;
 
 namespace o3
 {
+
+/**
+ * Operand pre-shift helpers for logical masking (ISA independent).
+ * Some instructions shift one source operand BEFORE the AND / OR (ARM:
+ * and x0, x1, x2, lsl #8).  The ISA only describes the shift
+ * (StaticInst::getSrcPreShift); the arithmetic is done here.
+ */
+namespace preshift
+{
+
+inline uint64_t
+wmask(unsigned w)
+{
+    return w >= 64 ? ~0ULL : ((1ULL << w) - 1);
+}
+
+/** Value the operand presents to the bitwise op after the pre-shift. */
+inline uint64_t
+apply(uint64_t raw, const StaticInst::PreShift &ps, unsigned w)
+{
+    using K = StaticInst::ShiftKind;
+    if (ps.kind == K::None)
+        return raw;
+    const uint64_t wm = wmask(w);
+    const uint64_t v = raw & wm;
+    const unsigned a = ps.amount % w;
+    switch (ps.kind) {
+      case K::Lsl:
+        return (v << a) & wm;
+      case K::Lsr:
+        return v >> a;
+      case K::Asr: {
+        const int64_t s = (w >= 64) ? (int64_t)v
+                                    : ((int64_t)(v << (64 - w)) >> (64 - w));
+        return (uint64_t)(s >> a) & wm;
+      }
+      default:  // Ror
+        return a ? (((v >> a) | (v << (w - a))) & wm) : v;
+    }
+}
+
+/**
+ * Inverse view.  'pass' = RESULT bit positions through which a flip is
+ * visible (AND: where the other operand is 1, OR: where it is 0).
+ * Returns the bits of the pre-shifted operand whose flip reaches one.
+ */
+inline uint64_t
+live(uint64_t pass, const StaticInst::PreShift &ps, unsigned w)
+{
+    using K = StaticInst::ShiftKind;
+    if (ps.kind == K::None)
+        return pass;
+    const uint64_t wm = wmask(w);
+    const uint64_t P = pass & wm;
+    const unsigned a = ps.amount % w;
+    if (a == 0)
+        return P;
+    switch (ps.kind) {
+      case K::Lsl:      // bit i appears at result bit i + a
+        return P >> a;
+      case K::Lsr:      // bit i appears at result bit i - a (i >= a)
+        return (P << a) & wm;
+      case K::Asr: {    // like Lsr, and the sign bit also fills the top a
+        uint64_t l = ((P & wmask(w - a)) << a) & wm;
+        if (P >> (w - a))
+            l |= 1ULL << (w - 1);
+        return l;
+      }
+      default:          // Ror: bit i appears at result bit (i - a) mod w
+        return ((P << a) | (P >> (w - a))) & wm;
+    }
+}
+
+} // namespace preshift
+
+namespace cmpmask
+{
+
+using Kind = StaticInst::CmpKind;
+
+/** Branch outcome ("taken") for operands a, b of width w bits. */
+inline bool
+outcome(Kind k, uint64_t a, uint64_t b, unsigned w)
+{
+    const uint64_t wm = preshift::wmask(w);
+    a &= wm;
+    b &= wm;
+    const int64_t sa = (w >= 64) ? (int64_t)a
+                                 : ((int64_t)(a << (64 - w))) >> (64 - w);
+    const int64_t sb = (w >= 64) ? (int64_t)b
+                                 : ((int64_t)(b << (64 - w))) >> (64 - w);
+    switch (k) {
+      case Kind::Eq:  return a == b;
+      case Kind::Ne:  return a != b;
+      case Kind::Lt:  return sa < sb;
+      case Kind::Ge:  return sa >= sb;
+      case Kind::Ltu: return a < b;
+      case Kind::Geu: return a >= b;
+      default:        return false;
+    }
+}
+
+/**
+ * Bits of operand 'self' whose single flip changes the outcome.  'other' is
+ * the value of the other operand (0 for beqz / bnez / x0), 'selfFirst' says
+ * whether 'self' is the first compare operand.
+ */
+inline uint64_t
+liveBits(Kind k, uint64_t self, uint64_t other, bool selfFirst, unsigned w)
+{
+    const uint64_t wm = preshift::wmask(w);
+    self &= wm;
+    other &= wm;
+    if (k == Kind::Eq || k == Kind::Ne) {
+        const uint64_t x = self ^ other;
+        if (x == 0)
+            return wm;                  // equal: any flip makes them differ
+        if ((x & (x - 1)) == 0)
+            return x;                   // differ in one bit: that bit only
+        return 0;                       // differ in 2+ bits: one flip cannot
+                                        // make them equal
+    }
+    auto res = [&](uint64_t s) {
+        return selfFirst ? outcome(k, s, other, w) : outcome(k, other, s, w);
+    };
+    const bool base = res(self);
+    uint64_t live = 0;
+    for (unsigned i = 0; i < w; i++)
+        if (res(self ^ (1ULL << i)) != base)
+            live |= 1ULL << i;
+    return live;
+}
+
+} // namespace cmpmask
 
 class DynInst : public ExecContext, public RefCounted
 {
@@ -574,13 +709,10 @@ class DynInst : public ExecContext, public RefCounted
     bool isCondCtrl()     const { return staticInst->isCondCtrl(); }
     bool isUncondCtrl()   const { return staticInst->isUncondCtrl(); }
 
-    bool isIntAlu()      const { return staticInst->isIntAlu(); }
-    bool isFloatAlu()     const { return staticInst->isFloatAlu(); }
     bool isLogical()      const { return staticInst->isLogical(); }
     bool isAnd()          const { return staticInst->isAnd(); }
     bool isOr()           const { return staticInst->isOr(); }
     bool isShift()        const { return staticInst->isShift(); }
-    bool isCmp()          const { return staticInst->isCmp(); }
 
     bool isSerializing()  const { return staticInst->isSerializing(); }
     bool
@@ -1154,14 +1286,18 @@ class DynInst : public ExecContext, public RefCounted
 
             if (bytes == sizeof(RegVal)) {
                 setRegOperand(staticInst.get(), idx,
-                        cpu->getReg(prev_phys_reg, (uint16_t)0, threadNumber));
+                        cpu->getReg(prev_phys_reg,
+                                    (uint16_t)PhysRegId::InstTypeForward,
+                                    threadNumber));
             } else {
                 const size_t size = original_dest_reg.regClass().regBytes();
                 auto val = std::make_unique<uint8_t[]>(size);
-                cpu->getReg(prev_phys_reg, val.get(), (uint16_t)0,
+                cpu->getReg(prev_phys_reg, val.get(),
+                            (uint16_t)PhysRegId::InstTypeForward,
                             threadNumber);
                 setRegOperand(staticInst.get(), idx, val.get());
             }
+            cpu->getRegFile().forwardAce(prev_phys_reg, renamedDestIdx(idx));
         }
     }
     /** Traps to handle specified fault. */
@@ -1183,243 +1319,377 @@ class DynInst : public ExecContext, public RefCounted
     performLogicalMasking() {
 
         int numSrcs = numSrcRegs();
+        const uint16_t types = getInstTypeFlags();
 
-        std::vector<bool> regFirstRead(numSrcs, false);
         std::vector<gem5::StaticInst::ImmOperand> imms =
                              staticInst->getImmediates();
 
-        if (DTRACE(ACEAnalysis)) {
-            // Print only the first few instances of every micro-op name.
-            static std::unordered_map<std::string, int> shown;
-            const std::string nm = staticInst->getName();
-            if (shown[nm]++ < 6) {
-                std::string line = std::string("and/or/shift/ctrl=") +
-                    (isAnd() ? "1" : "0") + (isOr() ? "1" : "0") +
-                    (isShift() ? "1" : "0") + (isControl() ? "1" : "0") +
-                    " srcs=" + std::to_string(numSrcs) +
-                    " imms=" + std::to_string(imms.size());
-                if (numDestRegs() > 0) {
-                    const RegId &d = staticInst->destRegIdx(0);
-                    line += " dest0=" + std::to_string((int)d.classValue()) +
-                            ":" + std::to_string((int)d.index());
-                }
-                for (int i = 0; i < numSrcs; i++) {
-                    const RegId &s = staticInst->srcRegIdx(i);
-                    line += " | s" + std::to_string(i) + "=" +
-                        std::to_string((int)s.classValue()) + ":" +
-                        std::to_string((int)s.index()) +
-                        " val=" + std::to_string((unsigned long long)
-                                                 srcRegValues[i]) +
-                        " dur=" + std::to_string(
-                            (unsigned long long)srcRegReadDurations[i]);
-                }
-                for (size_t i = 0; i < imms.size(); i++)
-                    line += " | imm" + std::to_string(i) + "=" +
-                        std::to_string((unsigned long long)imms[i].value) +
-                        "/" + std::to_string(imms[i].bytes) + "B";
-                DPRINTF(ACEAnalysis, "MASKDBG %s | %s | %s\n", nm,
-                        staticInst->disassemble(0), line);
+        constexpr int MaxOperands = 16;
+
+        struct Operand
+        {
+            PhysRegIdPtr reg;
+            RegVal value;        // value read (same for every member slot)
+            Tick duration;       // sum of the member slots' read intervals
+            int carrier;         // slot that carries the interval (stash)
+            bool data;           // some slot is a Data operand
+            bool inverted;       // some slot is an InvertedData operand
+            bool count;          // some slot is the shift count
+            bool merge;          // some slot is a Merge read (old destination)
+            bool dbl;            // some slot is a double shift 2nd operand
+            bool flag;           // some slot is a Flag read (v0)
+            int first;           // first slot of this register (data copy)
+            int nslots;          // how many source slots use this register
+        };
+
+        // Full, unmasked credit for one slot (the old "else" path).
+        auto creditFull = [&](int idx) {
+            const PhysRegIdPtr r = renamedSrcIdx(idx);
+            if (r->is(InvalidRegClass) ||
+                r->is(MiscRegClass))
+                return;
+            const int64_t regBits = (int64_t)r->regClass().regBytes() * 8;
+            const int64_t full = (int64_t)srcRegReadDurations[idx] * regBits;
+            r->addTotalAceValue(full);
+            r->addInstTypeAceValue(types, full);
+            srcRegPendingAceValues[idx] = full;     // dead-inst refund stash
+        };
+
+        // Vector sources: only the lane-wise path may mask them.
+        bool vectorOperand = false;   // some VecRegClass source
+        bool otherWide = false;       // elem/pred/matrix source: never masked
+        for (int idx = 0; idx < numSrcs; idx++) {
+            const auto c = renamedSrcIdx(idx)->classValue();
+            if (c == VecRegClass)
+                vectorOperand = true;
+            else if (c == VecElemClass || c == VecPredRegClass ||
+                     c == MatRegClass)
+                otherWide = true;
+        }
+        const unsigned liveBits =
+            vectorOperand ? staticInst->getVecLiveBits() : 0;
+        const unsigned laneW =
+            vectorOperand ? staticInst->getLaneBits() : 0;
+        bool laneMode = vectorOperand && !otherWide && liveBits && laneW &&
+                        (liveBits % laneW == 0);
+        for (int idx = 0; laneMode && idx < numSrcs; idx++) {
+            const PhysRegIdPtr r = renamedSrcIdx(idx);
+            if (r->classValue() == VecRegClass) {
+                const size_t rb = r->regClass().regBytes() * 8;
+                if (rb < liveBits || (rb % liveBits) != 0)
+                    laneMode = false;
             }
         }
 
-        // 1. Identify which registers are being read for the first time
-        for (int idx = 0; idx < numSrcs; idx++) {
-            const PhysRegIdPtr reg = renamedSrcIdx(idx);
-            if (reg->is(InvalidRegClass)) continue;
+        // Conditional branch whose outcome depends on the compare of two
+        // registers (RISC-V only for now: other ISAs return None).
+        const StaticInst::CmpKind cmpKind =
+            cpu->isLogicalMaskingEnabled() ? staticInst->getCmpKind()
+                                           : StaticInst::CmpKind::None;
+        const bool cmpOp = cmpKind != StaticInst::CmpKind::None;
 
-            if (!reg->getHasBeenRead()) {
-                regFirstRead[idx] = true;
+        const bool maskable = cpu->isLogicalMaskingEnabled() &&
+                              (isAnd() || isOr() || isShift() || cmpOp) &&
+                              numSrcs <= MaxOperands && !otherWide &&
+                              (!vectorOperand || laneMode);
+        if (!maskable) {
+            for (int idx = 0; idx < numSrcs; idx++)
+                creditFull(idx);
+            return;
+        }
+
+        // 1. Group the slots by physical register and collect their roles.
+        Operand ops[MaxOperands];
+        int opOfSlot[MaxOperands];
+        int nOps = 0;
+        for (int idx = 0; idx < numSrcs; idx++) {
+            opOfSlot[idx] = -1;
+            const PhysRegIdPtr r = renamedSrcIdx(idx);
+            if (r->is(InvalidRegClass) ||
+                r->is(MiscRegClass))
+                continue;
+
+            int o = -1;
+            for (int k = 0; k < nOps; k++) {
+                if (ops[k].reg == r) {
+                    o = k;
+                    break;
+                }
+            }
+            if (o < 0) {
+                o = nOps++;
+                ops[o] = {r, srcRegValues[idx], 0, idx,
+                          false, false, false, false, false,
+                          false, idx, 0};
+            }
+            opOfSlot[idx] = o;
+            Operand &O = ops[o];
+            O.nslots++;
+            O.duration += srcRegReadDurations[idx];
+            if (srcRegReadDurations[idx] > srcRegReadDurations[O.carrier])
+                O.carrier = idx;
+
+            switch (staticInst->getSrcRole(idx)) {
+              case gem5::StaticInst::SrcRole::Data:
+                O.data = true;
+                break;
+              case gem5::StaticInst::SrcRole::InvertedData:
+                O.inverted = true;
+                break;
+              case gem5::StaticInst::SrcRole::ShiftCount:
+                O.count = true;
+                break;
+              case gem5::StaticInst::SrcRole::Merge:
+                O.merge = true;
+                break;
+              case gem5::StaticInst::SrcRole::DoubleData:
+                O.dbl = true;
+                break;
+              case gem5::StaticInst::SrcRole::Flag:
+                O.flag = true;
+                break;
+              default:
+                break;
             }
         }
 
-        //DPRINTF(ACEAnalysis, "Inst: %s | numSrcs: %d | numImms: %d\n",
-        //  staticInst->getName(), numSrcs, (int)imms.size());
+        // 2. What the operation looks like.
+        const unsigned opBits = staticInst->getOperandBits(); // 0 = whole reg
+        const unsigned laneBits = staticInst->getLaneBits();    // 0 = no lanes
+        const bool andOp = isAnd();
+        const bool orOp = !andOp && isOr();
+        const bool shiftOp = !andOp && !orOp && isShift();
 
-        // 2. Process each register
-        for (int idx = 0; idx < numSrcs; idx++) {
+        RegVal shiftAmt = 0;
+        if (shiftOp) {
+            RegVal raw = 0;
+            if (!imms.empty()) {
+                raw = imms[0].value;
+            } else {
+                for (int k = 0; k < nOps; k++) {
+                    if (ops[k].count) {
+                        raw = ops[k].value;
+                        break;
+                    }
+                }
+            }
+            shiftAmt = staticInst->effectiveShiftCount(raw);
+        }
+        bool doubleShift = false;       // SHLD/SHRD: two data operands
+        for (int k = 0; k < nOps; k++)
+            doubleShift = doubleShift || ops[k].dbl;
 
-            const PhysRegIdPtr reg = renamedSrcIdx(idx);
-            //DPRINTF(ACEAnalysis, "Inst: %s | Reg Class: %s\n",
-            //  staticInst->getName(), reg->classValue());
-            if (reg->is(CCRegClass) || reg->is(MiscRegClass)) {
+        // 3. How many bits of every operand can still change the result?
+        int aceBits[MaxOperands];
+        // Lane-wise (vector) operand descriptions.
+        laneace::Src ls[MaxOperands];
+        const laneace::Op laneKind =
+            andOp ? laneace::Op::And
+                  : (orOp ? laneace::Op::Or : laneace::Op::Shift);
+        laneace::ShiftSem laneSem;
+        if (laneMode && shiftOp)
+        {
+            const gem5::StaticInst::ShiftSem ss = staticInst->getShiftSem();
+            laneSem.count = static_cast<laneace::CountKind>(ss.count);
+            laneSem.arith = ss.arith;
+        }
+        if (laneMode) {
+            for (int k = 0; k < nOps; k++) {
+                const Operand &O = ops[k];
+                laneace::Src &S = ls[k];
+                S.isVec = (O.reg->classValue() == VecRegClass);
+                S.scalar = O.value;
+                S.data = O.data;
+                S.inverted = O.inverted;
+                S.count = O.count;
+                if (S.isVec) {
+                    const auto &buf = srcRegValuesLarge[O.first];
+                    if (buf.size() >= liveBits / 8)
+                        S.bytes = buf.data();
+                }
+                S.noMask = O.merge || O.flag || O.dbl ||
+                           O.reg->getHasBeenRead();
+            }
+        }
+
+        for (int k = 0; k < nOps; k++) {
+            Operand &O = ops[k];
+            aceBits[k] = -1;                // -1: no masking, full credit
+
+            const size_t regBits = O.reg->regClass().regBytes() * 8;
+            if (laneMode) {
+                const int64_t b = laneace::laneAceBits(
+                    k, ls, nOps, laneKind, !imms.empty(),
+                    imms.empty() ? 0 : imms[0].value, laneW,
+                    liveBits / laneW, laneSem);
+                if (b >= 0) {
+                    const int64_t scale =
+                        (O.reg->classValue() == VecRegClass)
+                            ? (int64_t)(regBits / liveBits) : 1;
+                    aceBits[k] = (int)std::min<int64_t>(b * scale,
+                                                        (int64_t)regBits);
+                }
+                continue;       // -1: full credit in step 4
+            }
+
+            const bool large = (O.reg->classValue() == VecRegClass ||
+                                O.reg->classValue() == VecPredRegClass ||
+                                O.reg->classValue() == MatRegClass);
+            const bool isDataOp = O.data || O.inverted;
+
+            // Only values nobody has read "for real" yet (the existing rule),
+            // scalar registers, and not 8-bit ops (AH/BH-style operands).
+            if (O.reg->getHasBeenRead() || large || regBits > 64 ||
+                opBits == 8 || !(isDataOp || O.count || O.dbl))
+                continue;
+
+            if (cmpOp) {
+                // Conditional branch: a flip of this operand matters only if
+                // it changes the comparison.  Full credit (aceBits stays -1)
+                // unless both operands are plain data operands (two
+                // DIFFERENT registers, or a register and x0, or the
+                // one-source beqz / bnez which compares with zero).
+                auto plain = [](const Operand &P) {
+                    return P.data && !P.inverted && !P.count && !P.merge &&
+                           !P.flag && !P.dbl && P.nslots == 1;
+                };
+                const unsigned w = (opBits && opBits < regBits) ? opBits
+                                                                : regBits;
+                bool ok = plain(O);
+                bool selfFirst = true;
+                RegVal other = 0;
+                if (ok) {
+                    if (numSrcs == 1) {
+                        ok = (nOps == 1);           // beqz / bnez: vs zero
+                    } else if (numSrcs == 2 && nOps == 2) {
+                        ok = plain(ops[1 - k]);
+                        other = ops[1 - k].value;
+                        selfFirst = (O.first == 0);
+                    } else if (numSrcs == 2 && nOps == 1) {
+                        // The other source slot is x0 (InvalidRegClass,
+                        // value 0).  The same register in both slots has
+                        // nslots == 2, is not 'plain': full credit.
+                        const int os = (O.first == 0) ? 1 : 0;
+                        ok = renamedSrcIdx(os)->is(InvalidRegClass);
+                        selfFirst = (O.first == 0);
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    const RegVal live = cmpmask::liveBits(
+                        cmpKind, O.value, other, selfFirst, w);
+                    aceBits[k] = __builtin_popcountll(live);
+
+                    // TEMPORARY model check: remove after a clean run.
+                    const RegVal a = selfFirst ? O.value : other;
+                    const RegVal b = selfFirst ? other : O.value;
+                    const bool model = cmpmask::outcome(cmpKind, a, b, w);
+                    std::unique_ptr<PCStateBase> tgt = branchTarget();
+                    std::unique_ptr<PCStateBase> nxt(pc->clone());
+                    staticInst->advancePC(*nxt);
+                    const bool taken = nxt->instAddr() == tgt->instAddr();
+                    static int nBad = 0;
+                    if (model != taken && nBad++ < 20)
+                        warn("branch masking model disagrees with the "
+                             "branch: sn %llu pc %#x model %d real %d",
+                             seqNum, pc->instAddr(), model, taken);
+                }
                 continue;
             }
-            size_t regBytes = reg->regClass().regBytes();
 
-            if (regFirstRead[idx] && (isAnd() || isOr() || isShift()) &&
-                                      cpu->isLogicalMaskingEnabled()) {
-                int aceBits = 0;
-                bool isLarge = (reg->classValue() == VecRegClass ||
-                                reg->classValue() == VecPredRegClass ||
-                                reg->classValue() == MatRegClass);
+            const unsigned width = (opBits && opBits < regBits) ? opBits
+                                                                : regBits;
+            const RegVal widthMask = (width >= 64) ? ~0ULL
+                                                    : ((1ULL << width) - 1);
+            const RegVal regMask = (regBits >= 64) ? ~0ULL
+                                                    : ((1ULL << regBits) - 1);
+            int bits = 0;
 
-                if (isAnd()) {
-                    if (!isLarge) {
-                        RegVal combinedMask = ~0ULL; // Start with all 1s
+            // A double shift by >= the operand width swaps the roles of its
+            // two operands (never happens for 32/64-bit): give full credit.
+            if (doubleShift && shiftAmt >= width)
+                continue;
 
-                        for (int mIdx = 0; mIdx < numSrcs; mIdx++) {
-                            const PhysRegIdPtr mReg = renamedSrcIdx(mIdx);
-
-                            if (mIdx == idx || mReg->is(CCRegClass) ||
-                                mReg->is(MiscRegClass) ||
-                                mReg->is(InvalidRegClass)) continue;
-                            combinedMask &= srcRegValues[mIdx];
-                        }
-
-                        for (const auto &imm : imms) {
-                            RegVal neutralizedImm = (imm.bytes >= 8)
-                                ? imm.value
-                                : imm.value | ~((1ULL << (imm.bytes * 8)) - 1);
-                            combinedMask &= neutralizedImm;
-                        }
-
-                        uint64_t maskLimit = (regBytes >= 8) ?
-                        ~0ULL : (1ULL << (regBytes * 8)) - 1;
-                        aceBits = __builtin_popcountll(combinedMask
-                                                       & maskLimit);
-                    } else {
-                        std::vector<uint8_t> combinedMask(regBytes, 0xFF);
-                        for (int mIdx = 0; mIdx < numSrcs; mIdx++) {
-                            const PhysRegIdPtr mReg = renamedSrcIdx(mIdx);
-                            if (mIdx == idx || mReg->is(CCRegClass) ||
-                                mReg->is(MiscRegClass) ||
-                                mReg->is(InvalidRegClass)) continue;
-                            for (size_t b = 0; b < regBytes; b++) {
-                                combinedMask[b] &= srcRegValuesLarge[mIdx][b];
-                            }
-                        }
-
-                        for (const auto &imm : imms) {
-                            for (size_t b = 0; b < regBytes; b++) {
-                                if (b < imm.bytes) {
-                                    combinedMask[b] &= static_cast<uint8_t>(
-                                        imm.value >> (b * 8));
-                                }
-                            }
-                        }
-
-                        for (uint8_t byte : combinedMask)
-                            aceBits += __builtin_popcount(byte);
-                    }
-                }
-                else if (isOr()) {
-                    if (!isLarge) {
-                        RegVal combinedMask = 0ULL; // Start with all 0s
-
-                        for (int mIdx = 0; mIdx < numSrcs; mIdx++) {
-                            const PhysRegIdPtr mReg = renamedSrcIdx(mIdx);
-
-                            if (mIdx == idx || mReg->is(CCRegClass) ||
-                                mReg->is(MiscRegClass) ||
-                                mReg->is(InvalidRegClass)) continue;
-                            combinedMask |= srcRegValues[mIdx];
-                        }
-
-                        for (const auto &imm : imms) {
-                            RegVal neutralizedImm = (imm.bytes >= 8)
-                                ? imm.value
-                                : imm.value & ((1ULL << (imm.bytes * 8)) - 1);
-                            combinedMask |= neutralizedImm;
-                        }
-
-                        uint64_t maskLimit = (regBytes >= 8) ?
-                        ~0ULL : (1ULL << (regBytes * 8)) - 1;
-
-                        aceBits = __builtin_popcountll(~combinedMask
-                                                        & maskLimit);
-                    } else {
-                        std::vector<uint8_t> combinedMask(regBytes, 0x00);
-                        for (int mIdx = 0; mIdx < numSrcs; mIdx++) {
-                            const PhysRegIdPtr mReg = renamedSrcIdx(mIdx);
-                            if (mIdx == idx || mReg->is(CCRegClass) ||
-                                mReg->is(MiscRegClass) ||
-                                mReg->is(InvalidRegClass)) continue;
-                            for (size_t b = 0; b < regBytes; b++) {
-                                combinedMask[b] |= srcRegValuesLarge[mIdx][b];
-                            }
-                        }
-
-                        for (const auto &imm : imms) {
-                            for (size_t b = 0; b < regBytes; b++) {
-                                if (b < imm.bytes) {
-                                    combinedMask[b] |= static_cast<uint8_t>(
-                                        imm.value >> (b * 8));
-                                }
-                            }
-                        }
-
-                        for (uint8_t byte : combinedMask) {
-                            aceBits += __builtin_popcount(
-                                static_cast<uint8_t>(~byte));
-                        }
-                    }
-                } else if (isShift()){
-                    RegVal shiftAmt = 0;
-                    bool isDataRegister = true;
-
-                    if (!imms.empty()) {
-                        shiftAmt = imms[0].value;
-                    } else if (numSrcs > 1) {
-                        shiftAmt = srcRegValues[numSrcs - 1] &
-                                   (regBytes * 8 - 1);
-
-                        if (idx == numSrcs - 1) {
-                            isDataRegister = false;
-                        }
-                    }
-
-                    size_t totalRegBits = regBytes * 8;
-
-                    if (!isDataRegister) {
-                        aceBits = totalRegBits;
-                    } else {
-                        if (!isLarge) {
-                            if (shiftAmt >= totalRegBits) {
-                                aceBits = 0;
-                            } else {
-                                aceBits = totalRegBits - shiftAmt;
-                            }
-                        } /*else {
-
-                            size_t laneWidthBits = totalRegBits;
-
-                            auto mediaOp = dynamic_cast
-                            <const X86ISA::MediaOpBase*>(staticInst.get());
-                            if (mediaOp && mediaOp->getSrcSize() > 0) {
-                                laneWidthBits = mediaOp->getSrcSize() * 8;
-                            }
-
-                            if (shiftAmt >= laneWidthBits) {
-                                aceBits = 0;
-                            } else {
-                                size_t numLanes =
-                                totalRegBits / laneWidthBits;
-
-                                aceBits =
-                                (laneWidthBits - shiftAmt) * numLanes;
-                            }
-                        }*/
-                    }
-                } if (isControl()){
-
-                }
-
-                Tick curRegDuration = srcRegReadDurations[idx];
-                int64_t maskedAceValue = curRegDuration * aceBits;
-                reg->addTotalAceValue(maskedAceValue);
-
-                // --- DEAD INST TRACKING: Save the masked ACE ticks ---
-                srcRegPendingAceValues[idx] = maskedAceValue;
-            } else {
-
-                Tick curRegDuration = srcRegReadDurations[idx];
-                size_t regBits = reg->regClass().regBytes() * 8;
-                int64_t fullAceValue = curRegDuration * regBits;
-                reg->addTotalAceValue(fullAceValue);
-
-                // --- DEAD INST TRACKING ---
-                srcRegPendingAceValues[idx] = fullAceValue;
+            if (O.dbl && shiftOp) {
+                // SHLD/SHRD: exactly 'count' bits of the second operand are
+                // shifted in; the first operand keeps (width - count) bits.
+                bits += shiftAmt;
             }
+
+            if (isDataOp) {
+                if (andOp || orOp) {
+                    // A flip is seen only if every OTHER operand lets it
+                    // through: AND needs their bit = 1, OR needs it = 0.
+                    RegVal m = ~0ULL;
+                    for (int j = 0; j < nOps; j++) {
+                        if (j == k || !(ops[j].data || ops[j].inverted))
+                            continue;
+                        // The other operand as the AND / OR sees it (it may
+                        // be pre-shifted by the instruction, e.g. ARM).
+                        RegVal v = ops[j].value;
+                        if (ops[j].nslots == 1)
+                            v = preshift::apply(
+                                v, staticInst->getSrcPreShift(ops[j].first),
+                                width);
+                        const RegVal eff = (ops[j].inverted && !ops[j].data)
+                                           ? ~v : v;
+                        m &= andOp ? eff : ~eff;
+                    }
+                    for (const auto &imm : imms)
+                        m &= andOp ? imm.value : ~imm.value;
+                    // m = result bit positions that let a flip through; map
+                    // back to the bits of THIS operand if it is pre-shifted.
+                    if (O.nslots == 1)
+                        m = preshift::live(
+                            m, staticInst->getSrcPreShift(O.first), width);
+                    bits = __builtin_popcountll(m & widthMask);
+                } else if (shiftOp) {
+                    if (laneBits && laneBits <= regBits) {
+                        const unsigned lanes = regBits / laneBits;
+                        bits = lanes * ((shiftAmt >= laneBits)
+                                        ? 1 : (laneBits - shiftAmt));
+                    } else {
+                        bits = (shiftAmt >= width) ? 1 : (width - shiftAmt);
+                    }
+                }
+            }
+
+            if (O.count && shiftOp) {
+                // Only the bits the hardware uses as the count matter.
+                bits += __builtin_popcountll(
+                            staticInst->effectiveShiftCount(~0ULL) & regMask);
+            }
+
+            // Sub-32-bit ops keep the upper part of the old destination.
+            if (isDataOp && O.merge && opBits && opBits < 32)
+                bits += regBits - width;
+
+            aceBits[k] = std::min<int>(bits, (int)regBits);
+        }
+
+        // 4. Credit.
+        for (int k = 0; k < nOps; k++) {
+            Operand &O = ops[k];
+            if (aceBits[k] < 0) {
+                for (int idx = 0; idx < numSrcs; idx++)
+                    if (opOfSlot[idx] == k)
+                        creditFull(idx);
+                continue;
+            }
+            const int64_t regBits = (int64_t)O.reg->regClass().regBytes() * 8;
+            const int64_t masked = (int64_t)O.duration * aceBits[k];
+            const int64_t saved =
+                (int64_t)O.duration * (regBits - aceBits[k]);
+            O.reg->addTotalAceValue(masked);
+            O.reg->addInstTypeAceValue(types, masked);
+            O.reg->addMaskSavedAceValue(saved, cmpOp ? 3
+                                               : (andOp ? 0 : (orOp ? 1 : 2)));
+            O.reg->addInstTypeMaskSaved(types, saved);
+            for (int idx = 0; idx < numSrcs; idx++)
+                if (opOfSlot[idx] == k)
+                    srcRegPendingAceValues[idx] = (idx == O.carrier) ? masked
+                                                                      : 0;
         }
     }
 
@@ -1439,19 +1709,17 @@ class DynInst : public ExecContext, public RefCounted
     uint16_t
     getInstTypeFlags() const {
         uint16_t flags = 0;
-        if (isIntAlu())
-            flags |= PhysRegId::InstTypeIntAlu;
-        if (isFloatAlu())
-            flags |= PhysRegId::InstTypeFloatAlu;
-        if (isVector() && !isLoad() && !isStore() && !isControl())
-            flags |= PhysRegId::InstTypeVectorAlu;
         if (isLoad())     flags |= PhysRegId::InstTypeLoad;
         if (isStore())    flags |= PhysRegId::InstTypeStore;
-        if (isControl())  flags |= PhysRegId::InstTypeControl;
         if (isLogical())  flags |= PhysRegId::InstTypeLogical;
         if (isAnd())      flags |= PhysRegId::InstTypeAnd;
         if (isOr())       flags |= PhysRegId::InstTypeOr;
         if (isShift())    flags |= PhysRegId::InstTypeShift;
+        if (isCondCtrl())  flags |= PhysRegId::InstTypeBranch;
+        if (!flags)       flags |= PhysRegId::InstTypeOther;
+        flags |= PhysRegId::InstTypeAll;
+        // Routing only (not a stat bucket): getReg() / getRegOperand() skip
+        // these reads and performLogicalMasking() credits them.
 
         return flags;
     }
@@ -1470,7 +1738,7 @@ class DynInst : public ExecContext, public RefCounted
             srcRegValues[idx] = val;
             srcRegReadTicks[idx] = curTick();
 
-            if (!reg->is(MiscRegClass) && !reg->is(CCRegClass)) {
+            if (!reg->is(MiscRegClass)) {
 
                 srcRegReadDurations[idx] = durationBeforeRead;
                 size_t regBits = reg->regClass().regBytes() * 8;
@@ -1512,7 +1780,7 @@ class DynInst : public ExecContext, public RefCounted
             );
             srcRegReadTicks[idx] = curTick();
 
-            if (!reg->is(MiscRegClass) && !reg->is(CCRegClass)) {
+            if (!reg->is(MiscRegClass)) {
 
                 srcRegReadDurations[idx] = durationBeforeRead;
                 size_t regBits = bytes * 8;
